@@ -2766,7 +2766,6 @@ impl K8sResource for K8sEndpointSlice {
     }
 }
 
-#[cfg(test)]
 impl K8sResource for serde_json::Value {
     fn decode_list_pb(_data: &[u8]) -> io::Result<(Vec<Self>, String, Option<String>)> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "json only"))
