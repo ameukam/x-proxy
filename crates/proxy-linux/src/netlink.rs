@@ -5548,6 +5548,112 @@ mod linux {
     const POLICY_SET_BASE_INGRESS: &str = "baseline_ingress";
     const POLICY_SET_ISO_EGRESS: &str = "isolated_egress";
     const POLICY_SET_ISO_INGRESS: &str = "isolated_ingress";
+    const POLICY_SET_ADMIN_EGRESS_R: &str = "admin_egress_r";
+    const POLICY_SET_ADMIN_INGRESS_R: &str = "admin_ingress_r";
+    const POLICY_SET_NP_EGRESS_R: &str = "np_egress_r";
+    const POLICY_SET_NP_INGRESS_R: &str = "np_ingress_r";
+    const POLICY_SET_BASE_EGRESS_R: &str = "base_egress_r";
+    const POLICY_SET_BASE_INGRESS_R: &str = "base_ingress_r";
+
+    fn policy_range_set_name(
+        tier: proxy_core::PolicyTier,
+        dir: proxy_core::PolicyDirection,
+    ) -> &'static str {
+        match (tier, dir) {
+            (proxy_core::PolicyTier::Admin, proxy_core::PolicyDirection::Egress) => POLICY_SET_ADMIN_EGRESS_R,
+            (proxy_core::PolicyTier::Admin, proxy_core::PolicyDirection::Ingress) => POLICY_SET_ADMIN_INGRESS_R,
+            (proxy_core::PolicyTier::NetworkPolicy, proxy_core::PolicyDirection::Egress) => POLICY_SET_NP_EGRESS_R,
+            (proxy_core::PolicyTier::NetworkPolicy, proxy_core::PolicyDirection::Ingress) => POLICY_SET_NP_INGRESS_R,
+            (proxy_core::PolicyTier::Baseline, proxy_core::PolicyDirection::Egress) => POLICY_SET_BASE_EGRESS_R,
+            (proxy_core::PolicyTier::Baseline, proxy_core::PolicyDirection::Ingress) => POLICY_SET_BASE_INGRESS_R,
+        }
+    }
+
+    fn encode_policy_range_v4(r: &proxy_core::PolicyRangeKey) -> ([u8; 16], [u8; 16]) {
+        let mut lo = [0u8; 16];
+        let mut hi = [0u8; 16];
+        lo[0..4].copy_from_slice(&r.dst_lo.to_be_bytes());
+        hi[0..4].copy_from_slice(&r.dst_hi.to_be_bytes());
+        lo[4..8].copy_from_slice(&r.src_lo.to_be_bytes());
+        hi[4..8].copy_from_slice(&r.src_hi.to_be_bytes());
+        lo[8] = r.proto_lo;
+        hi[8] = r.proto_hi;
+        lo[12..14].copy_from_slice(&r.port_lo.to_be_bytes());
+        hi[12..14].copy_from_slice(&r.port_hi.to_be_bytes());
+        (lo, hi)
+    }
+
+    fn encode_policy_range_v6(r: &proxy_core::PolicyRangeKey128) -> ([u8; 40], [u8; 40]) {
+        let mut lo = [0u8; 40];
+        let mut hi = [0u8; 40];
+        lo[0..16].copy_from_slice(&r.dst_lo.to_be_bytes());
+        hi[0..16].copy_from_slice(&r.dst_hi.to_be_bytes());
+        lo[16..32].copy_from_slice(&r.src_lo.to_be_bytes());
+        hi[16..32].copy_from_slice(&r.src_hi.to_be_bytes());
+        lo[32] = r.proto_lo;
+        hi[32] = r.proto_hi;
+        lo[36..38].copy_from_slice(&r.port_lo.to_be_bytes());
+        hi[36..38].copy_from_slice(&r.port_hi.to_be_bytes());
+        (lo, hi)
+    }
+
+    fn put_policy_range_vmap_elem(b: &mut NlBatch, r: &proxy_core::PolicyRangeKey, a: proxy_core::PolicyAction) {
+        let (lo, hi) = encode_policy_range_v4(r);
+        let el = b.nest_start(NFTA_LIST_ELEM);
+        let kv = b.nest_start(NFTA_SET_ELEM_KEY);
+        b.put_attr(NFTA_DATA_VALUE, &lo);
+        b.nest_end(kv);
+        let ke = b.nest_start(NFTA_SET_ELEM_KEY_END);
+        b.put_attr(NFTA_DATA_VALUE, &hi);
+        b.nest_end(ke);
+        let dv = b.nest_start(NFTA_SET_ELEM_DATA);
+        let vd = b.nest_start(NFTA_DATA_VERDICT);
+        b.put_i32_be(NFTA_VERDICT_CODE, policy_verdict_code(a));
+        b.nest_end(vd);
+        b.nest_end(dv);
+        b.nest_end(el);
+    }
+
+    fn put_policy_range_key_elem(b: &mut NlBatch, r: &proxy_core::PolicyRangeKey) {
+        let (lo, hi) = encode_policy_range_v4(r);
+        let el = b.nest_start(NFTA_LIST_ELEM);
+        let kv = b.nest_start(NFTA_SET_ELEM_KEY);
+        b.put_attr(NFTA_DATA_VALUE, &lo);
+        b.nest_end(kv);
+        let ke = b.nest_start(NFTA_SET_ELEM_KEY_END);
+        b.put_attr(NFTA_DATA_VALUE, &hi);
+        b.nest_end(ke);
+        b.nest_end(el);
+    }
+
+    fn put_policy_range_vmap_elem_v6(b: &mut NlBatch, r: &proxy_core::PolicyRangeKey128, a: proxy_core::PolicyAction) {
+        let (lo, hi) = encode_policy_range_v6(r);
+        let el = b.nest_start(NFTA_LIST_ELEM);
+        let kv = b.nest_start(NFTA_SET_ELEM_KEY);
+        b.put_attr(NFTA_DATA_VALUE, &lo);
+        b.nest_end(kv);
+        let ke = b.nest_start(NFTA_SET_ELEM_KEY_END);
+        b.put_attr(NFTA_DATA_VALUE, &hi);
+        b.nest_end(ke);
+        let dv = b.nest_start(NFTA_SET_ELEM_DATA);
+        let vd = b.nest_start(NFTA_DATA_VERDICT);
+        b.put_i32_be(NFTA_VERDICT_CODE, policy_verdict_code(a));
+        b.nest_end(vd);
+        b.nest_end(dv);
+        b.nest_end(el);
+    }
+
+    fn put_policy_range_key_elem_v6(b: &mut NlBatch, r: &proxy_core::PolicyRangeKey128) {
+        let (lo, hi) = encode_policy_range_v6(r);
+        let el = b.nest_start(NFTA_LIST_ELEM);
+        let kv = b.nest_start(NFTA_SET_ELEM_KEY);
+        b.put_attr(NFTA_DATA_VALUE, &lo);
+        b.nest_end(kv);
+        let ke = b.nest_start(NFTA_SET_ELEM_KEY_END);
+        b.put_attr(NFTA_DATA_VALUE, &hi);
+        b.nest_end(ke);
+        b.nest_end(el);
+    }
 
     fn encode_policy_key(k: &proxy_core::PolicyKey) -> [u8; 16] {
         let mut out = [0u8; 16];
@@ -5662,6 +5768,34 @@ mod linux {
             set_id += 1;
             b.finish_msg();
         }
+        for name in [
+            POLICY_SET_ADMIN_EGRESS_R,
+            POLICY_SET_ADMIN_INGRESS_R,
+            POLICY_SET_NP_EGRESS_R,
+            POLICY_SET_NP_INGRESS_R,
+            POLICY_SET_BASE_EGRESS_R,
+            POLICY_SET_BASE_INGRESS_R,
+        ] {
+            b.start_nft_msg(NFT_MSG_NEWSET, NLM_F_REQUEST | NLM_F_CREATE, sock, NFPROTO_IPV4);
+            b.put_str(NFTA_SET_TABLE, POLICY_TABLE_NAME);
+            b.put_str(NFTA_SET_NAME, name);
+            b.put_u32_be(NFTA_SET_FLAGS, NFT_SET_INTERVAL | NFT_SET_MAP | NFT_SET_CONCAT);
+            b.put_u32_be(NFTA_SET_KEY_TYPE, KEY_IP_IP_PROTO_PORT);
+            b.put_u32_be(NFTA_SET_KEY_LEN, 16);
+            b.put_u32_be(NFTA_SET_DATA_TYPE, NFT_DATA_VERDICT);
+            b.put_u32_be(NFTA_SET_ID, set_id);
+            let d = b.nest_start(NFTA_SET_DESC);
+            let c = b.nest_start(NFTA_SET_DESC_CONCAT);
+            for fl in [4u32, 4, 1, 2] {
+                let elem = b.nest_start(NFTA_LIST_ELEM);
+                b.put_u32_be(NFTA_SET_FIELD_LEN, fl);
+                b.nest_end(elem);
+            }
+            b.nest_end(c);
+            b.nest_end(d);
+            set_id += 1;
+            b.finish_msg();
+        }
         for name in [POLICY_SET_ISO_EGRESS, POLICY_SET_ISO_INGRESS] {
             b.start_nft_msg(NFT_MSG_NEWSET, NLM_F_REQUEST | NLM_F_CREATE, sock, NFPROTO_IPV4);
             b.put_str(NFTA_SET_TABLE, POLICY_TABLE_NAME);
@@ -5711,25 +5845,31 @@ mod linux {
         b.add_rule_fam(sock, NFPROTO_IPV4, POLICY_TABLE_NAME, "forward", |r| {
             r.expr_immediate_verdict(NFT_JUMP, Some("policy_ingress"));
         });
-        for (ch, admin_s, np_s, iso_s, iso_off, base_s) in [
+        for (ch, admin_s, admin_r, np_s, np_r, iso_s, iso_off, base_s, base_r) in [
             (
                 "policy_egress",
                 POLICY_SET_ADMIN_EGRESS,
+                POLICY_SET_ADMIN_EGRESS_R,
                 POLICY_SET_NP_EGRESS,
+                POLICY_SET_NP_EGRESS_R,
                 POLICY_SET_ISO_EGRESS,
                 12u32, // ip saddr
                 POLICY_SET_BASE_EGRESS,
+                POLICY_SET_BASE_EGRESS_R,
             ),
             (
                 "policy_ingress",
                 POLICY_SET_ADMIN_INGRESS,
+                POLICY_SET_ADMIN_INGRESS_R,
                 POLICY_SET_NP_INGRESS,
+                POLICY_SET_NP_INGRESS_R,
                 POLICY_SET_ISO_INGRESS,
                 16u32, // ip daddr
                 POLICY_SET_BASE_INGRESS,
+                POLICY_SET_BASE_INGRESS_R,
             ),
         ] {
-            for map_name in [admin_s, np_s] {
+            for map_name in [admin_s, admin_r, np_s, np_r] {
                 b.add_rule_fam(sock, NFPROTO_IPV4, POLICY_TABLE_NAME, ch, |r| {
                     r.expr_payload(NFT_REG_1, NFT_PAYLOAD_NETWORK_HEADER, 16, 4);
                     r.expr_payload(NFT_REG32_01, NFT_PAYLOAD_NETWORK_HEADER, 12, 4);
@@ -5743,13 +5883,15 @@ mod linux {
                 r.expr_lookup(iso_s, NFT_REG_1, None);
                 r.expr_immediate_verdict(NF_DROP as i32, None);
             });
-            b.add_rule_fam(sock, NFPROTO_IPV4, POLICY_TABLE_NAME, ch, |r| {
-                r.expr_payload(NFT_REG_1, NFT_PAYLOAD_NETWORK_HEADER, 16, 4);
-                r.expr_payload(NFT_REG32_01, NFT_PAYLOAD_NETWORK_HEADER, 12, 4);
-                r.expr_meta(NFT_REG32_02, NFT_META_L4PROTO);
-                r.expr_payload(NFT_REG32_03, NFT_PAYLOAD_TRANSPORT_HEADER, 2, 2);
-                r.expr_lookup(base_s, NFT_REG_1, Some(NFT_REG_VERDICT));
-            });
+            for map_name in [base_s, base_r] {
+                b.add_rule_fam(sock, NFPROTO_IPV4, POLICY_TABLE_NAME, ch, |r| {
+                    r.expr_payload(NFT_REG_1, NFT_PAYLOAD_NETWORK_HEADER, 16, 4);
+                    r.expr_payload(NFT_REG32_01, NFT_PAYLOAD_NETWORK_HEADER, 12, 4);
+                    r.expr_meta(NFT_REG32_02, NFT_META_L4PROTO);
+                    r.expr_payload(NFT_REG32_03, NFT_PAYLOAD_TRANSPORT_HEADER, 2, 2);
+                    r.expr_lookup(map_name, NFT_REG_1, Some(NFT_REG_VERDICT));
+                });
+            }
         }
         b.commit(sock)?;
         let mut eb = NlBatch::new();
@@ -5769,6 +5911,27 @@ mod linux {
                 let list = eb.nest_start(NFTA_SET_ELEM_LIST_ELEMENTS);
                 for (k, a) in chunk {
                     put_policy_vmap_elem(&mut eb, k, *a);
+                }
+                eb.nest_end(list);
+                eb.finish_msg();
+                eb.maybe_flush(sock);
+            }
+        }
+        for (name, entries) in [
+            (POLICY_SET_ADMIN_EGRESS_R, &tbl.admin_egress_ranges),
+            (POLICY_SET_ADMIN_INGRESS_R, &tbl.admin_ingress_ranges),
+            (POLICY_SET_NP_EGRESS_R, &tbl.np_egress_ranges),
+            (POLICY_SET_NP_INGRESS_R, &tbl.np_ingress_ranges),
+            (POLICY_SET_BASE_EGRESS_R, &tbl.baseline_egress_ranges),
+            (POLICY_SET_BASE_INGRESS_R, &tbl.baseline_ingress_ranges),
+        ] {
+            for chunk in entries.chunks(64) {
+                eb.start_nft_msg(NFT_MSG_NEWSETELEM, NLM_F_REQUEST | NLM_F_CREATE, sock, NFPROTO_IPV4);
+                eb.put_str(NFTA_SET_ELEM_LIST_TABLE, POLICY_TABLE_NAME);
+                eb.put_str(NFTA_SET_ELEM_LIST_SET, name);
+                let list = eb.nest_start(NFTA_SET_ELEM_LIST_ELEMENTS);
+                for (r, a) in chunk {
+                    put_policy_range_vmap_elem(&mut eb, r, *a);
                 }
                 eb.nest_end(list);
                 eb.finish_msg();
@@ -5821,6 +5984,24 @@ mod linux {
                     b.put_str(NFTA_SET_ELEM_LIST_SET, policy_set_name(tier, dir));
                     let list = b.nest_start(NFTA_SET_ELEM_LIST_ELEMENTS);
                     put_policy_key_elem(&mut b, &k);
+                    b.nest_end(list);
+                    b.finish_msg();
+                }
+                proxy_core::PolicyOp::AddRange(tier, dir, r, a) => {
+                    b.start_nft_msg(NFT_MSG_NEWSETELEM, NLM_F_REQUEST | NLM_F_CREATE, sock, NFPROTO_IPV4);
+                    b.put_str(NFTA_SET_ELEM_LIST_TABLE, POLICY_TABLE_NAME);
+                    b.put_str(NFTA_SET_ELEM_LIST_SET, policy_range_set_name(tier, dir));
+                    let list = b.nest_start(NFTA_SET_ELEM_LIST_ELEMENTS);
+                    put_policy_range_vmap_elem(&mut b, &r, a);
+                    b.nest_end(list);
+                    b.finish_msg();
+                }
+                proxy_core::PolicyOp::DelRange(tier, dir, r) => {
+                    b.start_nft_msg(NFT_MSG_DELSETELEM, NLM_F_REQUEST, sock, NFPROTO_IPV4);
+                    b.put_str(NFTA_SET_ELEM_LIST_TABLE, POLICY_TABLE_NAME);
+                    b.put_str(NFTA_SET_ELEM_LIST_SET, policy_range_set_name(tier, dir));
+                    let list = b.nest_start(NFTA_SET_ELEM_LIST_ELEMENTS);
+                    put_policy_range_key_elem(&mut b, &r);
                     b.nest_end(list);
                     b.finish_msg();
                 }
@@ -5900,6 +6081,34 @@ mod linux {
             set_id += 1;
             b.finish_msg();
         }
+        for name in [
+            POLICY_SET_ADMIN_EGRESS_R,
+            POLICY_SET_ADMIN_INGRESS_R,
+            POLICY_SET_NP_EGRESS_R,
+            POLICY_SET_NP_INGRESS_R,
+            POLICY_SET_BASE_EGRESS_R,
+            POLICY_SET_BASE_INGRESS_R,
+        ] {
+            b.start_nft_msg(NFT_MSG_NEWSET, NLM_F_REQUEST | NLM_F_CREATE, sock, NFPROTO_IPV6);
+            b.put_str(NFTA_SET_TABLE, POLICY_TABLE_NAME);
+            b.put_str(NFTA_SET_NAME, name);
+            b.put_u32_be(NFTA_SET_FLAGS, NFT_SET_INTERVAL | NFT_SET_MAP | NFT_SET_CONCAT);
+            b.put_u32_be(NFTA_SET_KEY_TYPE, KEY_V6_IP_IP_PROTO_PORT);
+            b.put_u32_be(NFTA_SET_KEY_LEN, 40);
+            b.put_u32_be(NFTA_SET_DATA_TYPE, NFT_DATA_VERDICT);
+            b.put_u32_be(NFTA_SET_ID, set_id);
+            let d = b.nest_start(NFTA_SET_DESC);
+            let c = b.nest_start(NFTA_SET_DESC_CONCAT);
+            for fl in [16u32, 16, 1, 2] {
+                let elem = b.nest_start(NFTA_LIST_ELEM);
+                b.put_u32_be(NFTA_SET_FIELD_LEN, fl);
+                b.nest_end(elem);
+            }
+            b.nest_end(c);
+            b.nest_end(d);
+            set_id += 1;
+            b.finish_msg();
+        }
         for name in [POLICY_SET_ISO_EGRESS, POLICY_SET_ISO_INGRESS] {
             b.start_nft_msg(NFT_MSG_NEWSET, NLM_F_REQUEST | NLM_F_CREATE, sock, NFPROTO_IPV6);
             b.put_str(NFTA_SET_TABLE, POLICY_TABLE_NAME);
@@ -5945,25 +6154,31 @@ mod linux {
         b.add_rule_fam(sock, NFPROTO_IPV6, POLICY_TABLE_NAME, "forward", |r| {
             r.expr_immediate_verdict(NFT_JUMP, Some("policy_ingress"));
         });
-        for (ch, admin_s, np_s, iso_s, iso_off, base_s) in [
+        for (ch, admin_s, admin_r, np_s, np_r, iso_s, iso_off, base_s, base_r) in [
             (
                 "policy_egress",
                 POLICY_SET_ADMIN_EGRESS,
+                POLICY_SET_ADMIN_EGRESS_R,
                 POLICY_SET_NP_EGRESS,
+                POLICY_SET_NP_EGRESS_R,
                 POLICY_SET_ISO_EGRESS,
                 8u32, // ip6 saddr
                 POLICY_SET_BASE_EGRESS,
+                POLICY_SET_BASE_EGRESS_R,
             ),
             (
                 "policy_ingress",
                 POLICY_SET_ADMIN_INGRESS,
+                POLICY_SET_ADMIN_INGRESS_R,
                 POLICY_SET_NP_INGRESS,
+                POLICY_SET_NP_INGRESS_R,
                 POLICY_SET_ISO_INGRESS,
                 24u32, // ip6 daddr
                 POLICY_SET_BASE_INGRESS,
+                POLICY_SET_BASE_INGRESS_R,
             ),
         ] {
-            for map_name in [admin_s, np_s] {
+            for map_name in [admin_s, admin_r, np_s, np_r] {
                 b.add_rule_fam(sock, NFPROTO_IPV6, POLICY_TABLE_NAME, ch, |r| {
                     r.expr_payload(NFT_REG_1, NFT_PAYLOAD_NETWORK_HEADER, 24, 16);
                     r.expr_payload(NFT_REG_2, NFT_PAYLOAD_NETWORK_HEADER, 8, 16);
@@ -5977,13 +6192,15 @@ mod linux {
                 r.expr_lookup(iso_s, NFT_REG_1, None);
                 r.expr_immediate_verdict(NF_DROP as i32, None);
             });
-            b.add_rule_fam(sock, NFPROTO_IPV6, POLICY_TABLE_NAME, ch, |r| {
-                r.expr_payload(NFT_REG_1, NFT_PAYLOAD_NETWORK_HEADER, 24, 16);
-                r.expr_payload(NFT_REG_2, NFT_PAYLOAD_NETWORK_HEADER, 8, 16);
-                r.expr_meta(NFT_REG_3, NFT_META_L4PROTO);
-                r.expr_payload(NFT_REG32_09, NFT_PAYLOAD_TRANSPORT_HEADER, 2, 2);
-                r.expr_lookup(base_s, NFT_REG_1, Some(NFT_REG_VERDICT));
-            });
+            for map_name in [base_s, base_r] {
+                b.add_rule_fam(sock, NFPROTO_IPV6, POLICY_TABLE_NAME, ch, |r| {
+                    r.expr_payload(NFT_REG_1, NFT_PAYLOAD_NETWORK_HEADER, 24, 16);
+                    r.expr_payload(NFT_REG_2, NFT_PAYLOAD_NETWORK_HEADER, 8, 16);
+                    r.expr_meta(NFT_REG_3, NFT_META_L4PROTO);
+                    r.expr_payload(NFT_REG32_09, NFT_PAYLOAD_TRANSPORT_HEADER, 2, 2);
+                    r.expr_lookup(map_name, NFT_REG_1, Some(NFT_REG_VERDICT));
+                });
+            }
         }
         b.commit(sock)?;
 
@@ -6014,6 +6231,27 @@ mod linux {
                     eb.nest_end(vd);
                     eb.nest_end(dv);
                     eb.nest_end(el);
+                }
+                eb.nest_end(list);
+                eb.finish_msg();
+                eb.maybe_flush(sock);
+            }
+        }
+        for (name, entries) in [
+            (POLICY_SET_ADMIN_EGRESS_R, &tbl.admin_egress_ranges),
+            (POLICY_SET_ADMIN_INGRESS_R, &tbl.admin_ingress_ranges),
+            (POLICY_SET_NP_EGRESS_R, &tbl.np_egress_ranges),
+            (POLICY_SET_NP_INGRESS_R, &tbl.np_ingress_ranges),
+            (POLICY_SET_BASE_EGRESS_R, &tbl.baseline_egress_ranges),
+            (POLICY_SET_BASE_INGRESS_R, &tbl.baseline_ingress_ranges),
+        ] {
+            for chunk in entries.chunks(32) {
+                eb.start_nft_msg(NFT_MSG_NEWSETELEM, NLM_F_REQUEST | NLM_F_CREATE, sock, NFPROTO_IPV6);
+                eb.put_str(NFTA_SET_ELEM_LIST_TABLE, POLICY_TABLE_NAME);
+                eb.put_str(NFTA_SET_ELEM_LIST_SET, name);
+                let list = eb.nest_start(NFTA_SET_ELEM_LIST_ELEMENTS);
+                for (r, a) in chunk {
+                    put_policy_range_vmap_elem_v6(&mut eb, r, *a);
                 }
                 eb.nest_end(list);
                 eb.finish_msg();
@@ -6086,6 +6324,24 @@ mod linux {
                     b.put_attr(NFTA_DATA_VALUE, &key);
                     b.nest_end(kv);
                     b.nest_end(el);
+                    b.nest_end(list);
+                    b.finish_msg();
+                }
+                proxy_core::PolicyOp128::AddRange(tier, dir, r, act) => {
+                    b.start_nft_msg(NFT_MSG_NEWSETELEM, NLM_F_REQUEST | NLM_F_CREATE, sock, NFPROTO_IPV6);
+                    b.put_str(NFTA_SET_ELEM_LIST_TABLE, POLICY_TABLE_NAME);
+                    b.put_str(NFTA_SET_ELEM_LIST_SET, policy_range_set_name(tier, dir));
+                    let list = b.nest_start(NFTA_SET_ELEM_LIST_ELEMENTS);
+                    put_policy_range_vmap_elem_v6(&mut b, &r, act);
+                    b.nest_end(list);
+                    b.finish_msg();
+                }
+                proxy_core::PolicyOp128::DelRange(tier, dir, r) => {
+                    b.start_nft_msg(NFT_MSG_DELSETELEM, NLM_F_REQUEST, sock, NFPROTO_IPV6);
+                    b.put_str(NFTA_SET_ELEM_LIST_TABLE, POLICY_TABLE_NAME);
+                    b.put_str(NFTA_SET_ELEM_LIST_SET, policy_range_set_name(tier, dir));
+                    let list = b.nest_start(NFTA_SET_ELEM_LIST_ELEMENTS);
+                    put_policy_range_key_elem_v6(&mut b, &r);
                     b.nest_end(list);
                     b.finish_msg();
                 }
@@ -6539,6 +6795,7 @@ mod linux_tests {
                 key: k,
                 action: proxy_core::PolicyAction::Accept,
             }],
+            range_rules: vec![],
             isolated_egress: vec![],
             isolated_ingress: vec![0x0a_f4_00_01],
         };
@@ -6556,6 +6813,7 @@ mod linux_tests {
                 key: k,
                 action: proxy_core::PolicyAction::Deny,
             }],
+            range_rules: vec![],
             isolated_egress: vec![0x0a_f4_00_02],
             isolated_ingress: vec![0x0a_f4_00_01],
         };
@@ -6586,6 +6844,7 @@ mod linux_tests {
                 key: k,
                 action: proxy_core::PolicyAction::Accept,
             }],
+            range_rules: vec![],
             isolated_egress: vec![],
             isolated_ingress: vec![pod_v6],
         };
@@ -6603,6 +6862,7 @@ mod linux_tests {
                 key: k,
                 action: proxy_core::PolicyAction::Deny,
             }],
+            range_rules: vec![],
             isolated_egress: vec![peer_v6],
             isolated_ingress: vec![pod_v6],
         };
@@ -6706,6 +6966,7 @@ mod linux_tests {
                 key: proxy_core::PolicyKey { dst_ip: dst_v4, src_ip: src_v4, proto: proxy_core::Proto::Tcp, dst_port: 80 },
                 action: proxy_core::PolicyAction::Accept,
             }],
+            range_rules: vec![],
             isolated_egress: vec![],
             isolated_ingress: vec![dst_v4],
         });
@@ -6717,35 +6978,61 @@ mod linux_tests {
                 key: proxy_core::PolicyKey128 { dst_ip: dst_v6, src_ip: src_v6, proto: proxy_core::Proto::Tcp, dst_port: 80 },
                 action: proxy_core::PolicyAction::Accept,
             }],
+            range_rules: vec![],
             isolated_egress: vec![],
             isolated_ingress: vec![dst_v6],
         });
         apply_policy_table_v4(&mut sock, &t4).expect("apply_policy_table_v4");
         apply_policy_table_v6(&mut sock, &t6).expect("apply_policy_table_v6");
 
-        // Only table ip x-policy and table ip6 x-policy exist: port 80 allowed, port 81 dropped
+        // Exact vmap: port 80 allowed, port 81 dropped
         assert!(probe("10.200.2.2", 80), "IPv4 :80 should be allowed by x-policy");
         assert!(!probe("10.200.2.2", 81), "IPv4 :81 should be dropped by x-policy");
         assert!(probe("fd00:200:2::2", 80), "IPv6 :80 should be allowed by x-policy");
         assert!(!probe("fd00:200:2::2", 81), "IPv6 :81 should be dropped by x-policy");
 
-        // Incremental Admin-tier Deny overrides NetworkPolicy Accept on :80
-        apply_policy_ops_v4(&mut sock, &[proxy_core::PolicyOp::AddRule(
-            proxy_core::PolicyTier::Admin,
-            proxy_core::PolicyDirection::Ingress,
-            proxy_core::PolicyKey { dst_ip: dst_v4, src_ip: src_v4, proto: proxy_core::Proto::Tcp, dst_port: 80 },
-            proxy_core::PolicyAction::Deny,
-        )]).expect("inc v4 admin deny");
-        apply_policy_ops_v6(&mut sock, &[proxy_core::PolicyOp128::AddRule(
-            proxy_core::PolicyTier::Admin,
-            proxy_core::PolicyDirection::Ingress,
-            proxy_core::PolicyKey128 { dst_ip: dst_v6, src_ip: src_v6, proto: proxy_core::Proto::Tcp, dst_port: 80 },
-            proxy_core::PolicyAction::Deny,
-        )]).expect("inc v6 admin deny");
+        // Incremental pipapo CIDR + endPort range (10.200.1.0/24 & fd00:200:1::/64 TCP 80..=81) opens :81
+        let cidr_v4 = proxy_core::PolicyRangeKey {
+            dst_lo: dst_v4, dst_hi: dst_v4,
+            src_lo: u32::from_be_bytes([10, 200, 1, 0]), src_hi: u32::from_be_bytes([10, 200, 1, 255]),
+            proto_lo: 6, proto_hi: 6, port_lo: 80, port_hi: 81,
+        };
+        let cidr_v6 = proxy_core::PolicyRangeKey128 {
+            dst_lo: dst_v6, dst_hi: dst_v6,
+            src_lo: u128::from_be_bytes("fd00:200:1::".parse::<std::net::Ipv6Addr>().unwrap().octets()),
+            src_hi: u128::from_be_bytes("fd00:200:1::ffff:ffff:ffff:ffff".parse::<std::net::Ipv6Addr>().unwrap().octets()),
+            proto_lo: 6, proto_hi: 6, port_lo: 80, port_hi: 81,
+        };
+        apply_policy_ops_v4(&mut sock, &[proxy_core::PolicyOp::AddRange(
+            proxy_core::PolicyTier::NetworkPolicy, proxy_core::PolicyDirection::Ingress,
+            cidr_v4, proxy_core::PolicyAction::Accept,
+        )]).expect("inc v4 cidr range accept");
+        apply_policy_ops_v6(&mut sock, &[proxy_core::PolicyOp128::AddRange(
+            proxy_core::PolicyTier::NetworkPolicy, proxy_core::PolicyDirection::Ingress,
+            cidr_v6, proxy_core::PolicyAction::Accept,
+        )]).expect("inc v6 cidr range accept");
+        assert!(probe("10.200.2.2", 81), "IPv4 :81 should be allowed by pipapo CIDR+endPort");
+        assert!(probe("fd00:200:2::2", 81), "IPv6 :81 should be allowed by pipapo CIDR+endPort");
 
-        assert!(!probe("10.200.2.2", 80), "IPv4 :80 should be dropped after Admin Deny");
-        assert!(!probe("fd00:200:2::2", 80), "IPv6 :80 should be dropped after Admin Deny");
-
+        // Incremental Admin-tier wildcard-port CIDR Deny overrides NetworkPolicy Accept on :80 and :81
+        let admin_deny_v4 = proxy_core::PolicyRangeKey {
+            dst_lo: dst_v4, dst_hi: dst_v4, src_lo: 0, src_hi: u32::MAX,
+            proto_lo: 0, proto_hi: 255, port_lo: 0, port_hi: 65535,
+        };
+        let admin_deny_v6 = proxy_core::PolicyRangeKey128 {
+            dst_lo: dst_v6, dst_hi: dst_v6, src_lo: 0, src_hi: u128::MAX,
+            proto_lo: 0, proto_hi: 255, port_lo: 0, port_hi: 65535,
+        };
+        apply_policy_ops_v4(&mut sock, &[proxy_core::PolicyOp::AddRange(
+            proxy_core::PolicyTier::Admin, proxy_core::PolicyDirection::Ingress,
+            admin_deny_v4, proxy_core::PolicyAction::Deny,
+        )]).expect("inc v4 admin wildcard deny");
+        apply_policy_ops_v6(&mut sock, &[proxy_core::PolicyOp128::AddRange(
+            proxy_core::PolicyTier::Admin, proxy_core::PolicyDirection::Ingress,
+            admin_deny_v6, proxy_core::PolicyAction::Deny,
+        )]).expect("inc v6 admin wildcard deny");
+        assert!(!probe("10.200.2.2", 80) && !probe("10.200.2.2", 81), "IPv4 :80/:81 dropped by Admin wildcard Deny");
+        assert!(!probe("fd00:200:2::2", 80) && !probe("fd00:200:2::2", 81), "IPv6 :80/:81 dropped by Admin wildcard Deny");
         let _ = delete_policy_table_v4(&mut sock);
         let _ = delete_policy_table_v6(&mut sock);
         let _ = srv.kill();

@@ -636,7 +636,7 @@ fn main() {
                 isolated_ingress.push(ip);
             }
         }
-        proxy_core::PolicySnapshot { rules, isolated_egress, isolated_ingress }
+        proxy_core::PolicySnapshot { rules, range_rules: vec![], isolated_egress, isolated_ingress }
     };
     let act_num = |a: proxy_core::PolicyAction| match a {
         proxy_core::PolicyAction::Deny => 0,
@@ -680,6 +680,7 @@ fn main() {
                     action: r.action,
                 })
                 .collect(),
+            range_rules: vec![],
             isolated_egress: s.isolated_egress.iter().map(|&ip| IPV6_ULA_BASE + ip as u128).collect(),
             isolated_ingress: s.isolated_ingress.iter().map(|&ip| IPV6_ULA_BASE + ip as u128).collect(),
         };
@@ -762,5 +763,120 @@ fn main() {
         mismatches, 0,
         "DRT failed with {mismatches}/{total_cases} mismatches (seed={seed:#x})"
     );
+    // Randomized 4D range + exact + Pass + isolation + incremental diff DRT (IPv4 + IPv6)
+    for _ in 0..500usize {
+        let gen_rng_snap = |rng: &mut Rng| -> proxy_core::PolicySnapshot {
+            let mut rules = Vec::new();
+            let mut range_rules = Vec::new();
+            for _ in 0..rng.range(6) {
+                let tier = match rng.range(3) {
+                    0 => proxy_core::PolicyTier::Admin,
+                    1 => proxy_core::PolicyTier::NetworkPolicy,
+                    _ => proxy_core::PolicyTier::Baseline,
+                };
+                let direction = if rng.range(2) == 0 {
+                    proxy_core::PolicyDirection::Egress
+                } else {
+                    proxy_core::PolicyDirection::Ingress
+                };
+                let action = match rng.range(3) {
+                    0 => proxy_core::PolicyAction::Accept,
+                    1 => proxy_core::PolicyAction::Deny,
+                    _ => proxy_core::PolicyAction::Pass,
+                };
+                let priority = rng.range(4) as u16;
+                if rng.range(2) == 0 {
+                    rules.push(proxy_core::PolicyRule {
+                        tier,
+                        direction,
+                        priority,
+                        key: proxy_core::PolicyKey {
+                            dst_ip: 100 + rng.range(4) as u32,
+                            src_ip: 100 + rng.range(4) as u32,
+                            proto: match rng.range(3) {
+                                0 => proxy_core::Proto::Tcp,
+                                1 => proxy_core::Proto::Udp,
+                                _ => proxy_core::Proto::Sctp,
+                            },
+                            dst_port: 80 + rng.range(4) as u16,
+                        },
+                        action,
+                    });
+                } else {
+                    let d1 = 100 + rng.range(4) as u32;
+                    let d2 = 100 + rng.range(4) as u32;
+                    let s1 = 100 + rng.range(4) as u32;
+                    let s2 = 100 + rng.range(4) as u32;
+                    let (proto_lo, proto_hi) = match rng.range(4) {
+                        0 => (6u8, 6u8),
+                        1 => (17u8, 17u8),
+                        2 => (132u8, 132u8),
+                        _ => (0u8, 255u8),
+                    };
+                    let p1 = 80 + rng.range(4) as u16;
+                    let p2 = 80 + rng.range(4) as u16;
+                    range_rules.push(proxy_core::PolicyRangeRule {
+                        tier,
+                        direction,
+                        priority,
+                        range: proxy_core::PolicyRangeKey {
+                            dst_lo: d1.min(d2),
+                            dst_hi: d1.max(d2),
+                            src_lo: s1.min(s2),
+                            src_hi: s1.max(s2),
+                            proto_lo,
+                            proto_hi,
+                            port_lo: p1.min(p2),
+                            port_hi: p1.max(p2),
+                        },
+                        action,
+                    });
+                }
+            }
+            let mut isolated_egress = Vec::new();
+            let mut isolated_ingress = Vec::new();
+            for ip in 100u32..104 {
+                if rng.range(2) == 0 {
+                    isolated_egress.push(ip);
+                }
+                if rng.range(2) == 0 {
+                    isolated_ingress.push(ip);
+                }
+            }
+            proxy_core::PolicySnapshot { rules, range_rules, isolated_egress, isolated_ingress }
+        };
+        let s1 = gen_rng_snap(&mut rng);
+        let s2 = gen_rng_snap(&mut rng);
+        let t1 = proxy_core::compile_policy(&s1);
+        let t2 = proxy_core::compile_policy(&s2);
+        let td = proxy_core::apply_policy_batch(&t1, &proxy_core::plan_policy_diff(&t1, &t2));
+        // Assert all 6 range maps in t1 & t2 are pairwise disjoint (pipapo EEXIST-free)
+        for v in [
+            &t1.admin_egress_ranges, &t1.admin_ingress_ranges,
+            &t1.np_egress_ranges, &t1.np_ingress_ranges,
+            &t1.baseline_egress_ranges, &t1.baseline_ingress_ranges,
+            &t2.admin_egress_ranges, &t2.admin_ingress_ranges,
+            &t2.np_egress_ranges, &t2.np_ingress_ranges,
+            &t2.baseline_egress_ranges, &t2.baseline_ingress_ranges,
+        ] {
+            for i in 0..v.len() {
+                for j in (i + 1)..v.len() {
+                    assert!(!v[i].0.overlaps(&v[j].0), "non-disjoint compiled range boxes");
+                }
+            }
+        }
+        let k = proxy_core::PolicyKey {
+            dst_ip: 100 + rng.range(4) as u32,
+            src_ip: 100 + rng.range(4) as u32,
+            proto: match rng.range(3) {
+                0 => proxy_core::Proto::Tcp,
+                1 => proxy_core::Proto::Udp,
+                _ => proxy_core::Proto::Sctp,
+            },
+            dst_port: 80 + rng.range(4) as u16,
+        };
+        assert_eq!(proxy_core::eval_policy_nft(&t1, &k), proxy_core::eval_policy_spec(&s1, &k));
+        assert_eq!(proxy_core::eval_policy_nft(&td, &k), proxy_core::eval_policy_spec(&s2, &k));
+    }
     println!("DRT PASSED: {total_cases}/{total_cases} randomized cases matched Lean 4 oracle bit-for-bit (seed={seed:#x})");
 }

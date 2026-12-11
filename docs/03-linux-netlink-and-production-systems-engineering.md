@@ -62,7 +62,7 @@ Two subtle Linux TCP edge cases were identified and fixed:
 
 `spawn_policy_reconciler` runs 4 streaming `?watch=true&allowWatchBookmarks=true&resourceVersion=...` reflector threads (`/api/v1/namespaces`, `/api/v1/pods`, `/apis/networking.k8s.io/v1/networkpolicies`, and `/apis/policy.networking.k8s.io/v1beta1/clusternetworkpolicies`) into a persistent `PolicyStore`:
 - **Deferred initial sync**: preserves any existing `table ip x-policy` across daemon restarts until all 4 reflectors deliver their initial `Reset` (`xproxy-pol-cnp` emits an empty `Reset` on HTTP `404` with 30s backoff when the `ClusterNetworkPolicy` CRD is absent).
-- **Selector parsing**: supports `podSelector`, `namespaceSelector`, and CNP `namespaces`/`pods` entities via `PolicyStore::namespace_matches`. Unsupported selectors (`matchExpressions`, `ipBlock`-only peers) and explicit `from: []` are skipped (fail-closed for `NetworkPolicy` allows; CNP `Deny` rules require explicit `ports` and `pods`/`namespaces` `matchLabels`).
+- **Selector & range compilation**: supports `podSelector`, `namespaceSelector`, `matchExpressions` (`In`/`NotIn`/`Exists`/`DoesNotExist`), `ipBlock` (`cidr` minus `except`), CNP `networks` CIDRs, container named ports, `endPort`/`portRange`, and wildcard `ports` across dual-stack IPv4/IPv6 using 6 exact hash maps + 6 pairwise-disjoint `pipapo` concatenated interval verdict maps (`NFT_SET_INTERVAL | NFT_SET_MAP | NFT_SET_CONCAT`). Unrecognized future fields on `ClusterNetworkPolicy` `Deny` rules fail closed instead of leaving traffic unblocked.
 - **Drift recovery**: falls back to full `apply_policy_table_v4` / `apply_policy_table_v6` if an incremental commit fails (e.g., external table flush `ENOENT`).
 
 ### 3.2 Kubeconfig `exec` Auth Plugins (GKE / EKS / AKS)

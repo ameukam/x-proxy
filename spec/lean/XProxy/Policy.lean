@@ -915,4 +915,329 @@ theorem policy_diff_equiv (s1 s2 : PolicySnapshot) (key : PolicyKey) :
   unfold evalPolicyNft evalPolicyDirNft
   simp only [hae, hai, hne, hni, hbe, hbi, hisoe, hisoi]
 
+
+/-!
+## Disjoint 4D Interval Range Policy Compiler (`pipapo` `nf_tables` maps)
+
+Models `ipBlock` (`cidr` minus `except`), CNP `networks`, `endPort` / `portRange`, and wildcard
+ports (`proto ∈ 0..255, port ∈ 0..65535`) as inclusive 4D boxes `[dLo, dHi] × [sLo, sHi] ×
+[pLo, pHi] × [ptLo, ptHi]`. Subtracting higher-priority boxes via `boxMinus` guarantees that all
+emitted `pipapo` entries are pairwise disjoint (so `nf_tables` never raises `EEXIST` and lookup is
+order-independent) while preserving `(priority, actionRank)` precedence including `Pass` hole-punching.
+-/
+
+structure PolicyRangeKey where
+  dstLo : Nat
+  dstHi : Nat
+  srcLo : Nat
+  srcHi : Nat
+  protoLo : Nat
+  protoHi : Nat
+  portLo : Nat
+  portHi : Nat
+  deriving DecidableEq, Repr
+
+structure PolicyRangeRule where
+  priority : Nat
+  range : PolicyRangeKey
+  action : PolicyAction
+  deriving DecidableEq, Repr
+
+def protoCode : Proto → Nat
+  | .tcp => 6
+  | .udp => 17
+  | .sctp => 132
+
+def rangeMatches (r : PolicyRangeKey) (k : PolicyKey) : Bool :=
+  decide (r.dstLo ≤ k.dstIp ∧ k.dstIp ≤ r.dstHi ∧
+          r.srcLo ≤ k.srcIp ∧ k.srcIp ≤ r.srcHi ∧
+          r.protoLo ≤ protoCode k.proto ∧ protoCode k.proto ≤ r.protoHi ∧
+          r.portLo ≤ k.dstPort ∧ k.dstPort ≤ r.portHi)
+
+def rangeDisjoint (a b : PolicyRangeKey) : Prop :=
+  ∀ k, ¬ (rangeMatches a k = true ∧ rangeMatches b k = true)
+
+def boxesOverlap (a b : PolicyRangeKey) : Bool :=
+  decide (a.dstLo ≤ b.dstHi ∧ b.dstLo ≤ a.dstHi ∧
+          a.srcLo ≤ b.srcHi ∧ b.srcLo ≤ a.srcHi ∧
+          a.protoLo ≤ b.protoHi ∧ b.protoLo ≤ a.protoHi ∧
+          a.portLo ≤ b.portHi ∧ b.portLo ≤ a.portHi)
+
+/-- Exact 4D box subtraction `a \ b`: returns up to 8 pairwise-disjoint sub-boxes covering
+    precisely the packets in `a` and not in `b`. -/
+def boxMinus (a b : PolicyRangeKey) : List PolicyRangeKey :=
+  if !boxesOverlap a b then [a]
+  else
+    let d1 := if a.dstLo < b.dstLo then [{ a with dstHi := b.dstLo - 1 }] else []
+    let d2 := if b.dstHi < a.dstHi then [{ a with dstLo := b.dstHi + 1 }] else []
+    let rd := { a with dstLo := max a.dstLo b.dstLo, dstHi := min a.dstHi b.dstHi }
+    let s1 := if rd.srcLo < b.srcLo then [{ rd with srcHi := b.srcLo - 1 }] else []
+    let s2 := if b.srcHi < rd.srcHi then [{ rd with srcLo := b.srcHi + 1 }] else []
+    let rs := { rd with srcLo := max rd.srcLo b.srcLo, srcHi := min rd.srcHi b.srcHi }
+    let p1 := if rs.protoLo < b.protoLo then [{ rs with protoHi := b.protoLo - 1 }] else []
+    let p2 := if b.protoHi < rs.protoHi then [{ rs with protoLo := b.protoHi + 1 }] else []
+    let rp := { rs with protoLo := max rs.protoLo b.protoLo, protoHi := min rs.protoHi b.protoHi }
+    let t1 := if rp.portLo < b.portLo then [{ rp with portHi := b.portLo - 1 }] else []
+    let t2 := if b.portHi < rp.portHi then [{ rp with portLo := b.portHi + 1 }] else []
+    d1 ++ d2 ++ s1 ++ s2 ++ p1 ++ p2 ++ t1 ++ t2
+
+def subtractBoxList (cur : List PolicyRangeKey) (b : PolicyRangeKey) : List PolicyRangeKey :=
+  cur.flatMap (fun a => boxMinus a b)
+
+def subtractAll (a : PolicyRangeKey) (blockers : List PolicyRangeKey) : List PolicyRangeKey :=
+  blockers.foldl subtractBoxList [a]
+
+def lookupRangeMap : List (PolicyRangeKey × PolicyAction) → PolicyKey → Option PolicyAction
+  | [], _ => none
+  | (r, a) :: rest, k => if rangeMatches r k then some a else lookupRangeMap rest k
+
+/-- Reference precedence-ordered range evaluator (rules assumed pre-sorted by `(priority, actionRank)`):
+    first matching rule wins; `Pass` returns `none` (falls through to lower tier). -/
+def evalRangeRulesSorted : List PolicyRangeRule → PolicyKey → Option PolicyAction
+  | [], _ => none
+  | r :: rest, k =>
+    if rangeMatches r.range k then
+      match r.action with
+      | .accept => some .accept
+      | .deny => some .deny
+      | .pass => none
+    else evalRangeRulesSorted rest k
+
+def compileRangeSortedAux (rules : List PolicyRangeRule) (seen : List PolicyRangeKey)
+    (acc : List (PolicyRangeKey × PolicyAction)) : List (PolicyRangeKey × PolicyAction) :=
+  match rules with
+  | [] => acc
+  | r :: rest =>
+    let pieces := subtractAll r.range seen
+    let acc' := match r.action with
+      | .pass => acc
+      | other => acc ++ pieces.map (fun p => (p, other))
+    compileRangeSortedAux rest (seen ++ [r.range]) acc'
+
+def compileRangeSorted (rules : List PolicyRangeRule) : List (PolicyRangeKey × PolicyAction) :=
+  compileRangeSortedAux rules [] []
+
+theorem boxMinus_mem (a b : PolicyRangeKey) (k : PolicyKey) :
+    (∃ r ∈ boxMinus a b, rangeMatches r k = true) ↔
+      (rangeMatches a k = true ∧ rangeMatches b k = false) := by
+  unfold boxMinus
+  cases hov : boxesOverlap a b
+  · simp only [Bool.not_false, ↓reduceIte, List.mem_singleton, exists_eq_left]
+    unfold boxesOverlap at hov
+    simp only [decide_eq_false_iff_not] at hov
+    constructor
+    · intro hma
+      refine ⟨hma, ?_⟩
+      unfold rangeMatches at hma ⊢
+      simp only [decide_eq_true_eq, decide_eq_false_iff_not] at hma ⊢
+      intro hmb
+      rcases hma with ⟨h1, h2, h3, h4, h5, h6, h7, h8⟩
+      rcases hmb with ⟨g1, g2, g3, g4, g5, g6, g7, g8⟩
+      exact hov ⟨Nat.le_trans h1 g2, Nat.le_trans g1 h2, Nat.le_trans h3 g4, Nat.le_trans g3 h4,
+                 Nat.le_trans h5 g6, Nat.le_trans g5 h6, Nat.le_trans h7 g8, Nat.le_trans g7 h8⟩
+    · exact And.left
+  · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    unfold boxesOverlap at hov
+    simp only [decide_eq_true_eq] at hov
+    rcases hov with ⟨o1, o2, o3, o4, o5, o6, o7, o8⟩
+    constructor
+    · rintro ⟨r, hr, hmk⟩
+      simp only [List.mem_append] at hr
+      unfold rangeMatches at hmk ⊢
+      simp only [decide_eq_true_eq, decide_eq_false_iff_not] at hmk ⊢
+      rcases hr with (((((((hr | hr) | hr) | hr) | hr) | hr) | hr) | hr)
+      all_goals
+        split at hr
+        · simp only [List.mem_singleton] at hr; subst hr
+          dsimp only [IpAddr, Port] at hmk ⊢
+          rcases hmk with ⟨h1, h2, h3, h4, h5, h6, h7, h8⟩
+          constructor
+          · refine ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega⟩
+          · intro hmb; rcases hmb with ⟨g1, g2, g3, g4, g5, g6, g7, g8⟩; omega
+        · simp at hr
+    · rintro ⟨hma, hnb⟩
+      unfold rangeMatches at hma hnb
+      simp only [decide_eq_true_eq, decide_eq_false_iff_not] at hma hnb
+      dsimp only [IpAddr, Port] at hma hnb
+      rcases hma with ⟨h1, h2, h3, h4, h5, h6, h7, h8⟩
+      let d : Nat := k.dstIp; let s : Nat := k.srcIp; let pt : Nat := k.dstPort
+      by_cases hd1 : d < b.dstLo
+      · refine ⟨{ a with dstHi := b.dstLo - 1 }, ?_, by unfold rangeMatches; simp only [decide_eq_true_eq]; dsimp only [IpAddr, Port]; refine ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega⟩⟩
+        have : a.dstLo < b.dstLo := by omega
+        simp [this]
+      · by_cases hd2 : b.dstHi < d
+        · refine ⟨{ a with dstLo := b.dstHi + 1 }, ?_, by unfold rangeMatches; simp only [decide_eq_true_eq]; dsimp only [IpAddr, Port]; refine ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega⟩⟩
+          have : b.dstHi < a.dstHi := by omega
+          simp [this]
+        · by_cases hs1 : s < b.srcLo
+          · refine ⟨{ a with dstLo := max a.dstLo b.dstLo, dstHi := min a.dstHi b.dstHi, srcHi := b.srcLo - 1 }, ?_, by unfold rangeMatches; simp only [decide_eq_true_eq]; dsimp only [IpAddr, Port]; refine ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega⟩⟩
+            have : a.srcLo < b.srcLo := by omega
+            simp [this]
+          · by_cases hs2 : b.srcHi < s
+            · refine ⟨{ a with dstLo := max a.dstLo b.dstLo, dstHi := min a.dstHi b.dstHi, srcLo := b.srcHi + 1 }, ?_, by unfold rangeMatches; simp only [decide_eq_true_eq]; dsimp only [IpAddr, Port]; refine ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega⟩⟩
+              have : b.srcHi < a.srcHi := by omega
+              simp [this]
+            · by_cases hp1 : protoCode k.proto < b.protoLo
+              · refine ⟨{ a with dstLo := max a.dstLo b.dstLo, dstHi := min a.dstHi b.dstHi, srcLo := max a.srcLo b.srcLo, srcHi := min a.srcHi b.srcHi, protoHi := b.protoLo - 1 }, ?_, by unfold rangeMatches; simp only [decide_eq_true_eq]; dsimp only [IpAddr, Port]; refine ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega⟩⟩
+                have : a.protoLo < b.protoLo := by omega
+                simp [this]
+              · by_cases hp2 : b.protoHi < protoCode k.proto
+                · refine ⟨{ a with dstLo := max a.dstLo b.dstLo, dstHi := min a.dstHi b.dstHi, srcLo := max a.srcLo b.srcLo, srcHi := min a.srcHi b.srcHi, protoLo := b.protoHi + 1 }, ?_, by unfold rangeMatches; simp only [decide_eq_true_eq]; dsimp only [IpAddr, Port]; refine ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega⟩⟩
+                  have : b.protoHi < a.protoHi := by omega
+                  simp [this]
+                · by_cases ht1 : pt < b.portLo
+                  · refine ⟨{ a with dstLo := max a.dstLo b.dstLo, dstHi := min a.dstHi b.dstHi, srcLo := max a.srcLo b.srcLo, srcHi := min a.srcHi b.srcHi, protoLo := max a.protoLo b.protoLo, protoHi := min a.protoHi b.protoHi, portHi := b.portLo - 1 }, ?_, by unfold rangeMatches; simp only [decide_eq_true_eq]; dsimp only [IpAddr, Port]; refine ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega⟩⟩
+                    have : a.portLo < b.portLo := by omega
+                    simp [this]
+                  · have ht2 : b.portHi < pt :=
+                      Classical.byContradiction fun hle =>
+                        hnb ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega⟩
+                    refine ⟨{ a with dstLo := max a.dstLo b.dstLo, dstHi := min a.dstHi b.dstHi, srcLo := max a.srcLo b.srcLo, srcHi := min a.srcHi b.srcHi, protoLo := max a.protoLo b.protoLo, protoHi := min a.protoHi b.protoHi, portLo := b.portHi + 1 }, ?_, by unfold rangeMatches; simp only [decide_eq_true_eq]; dsimp only [IpAddr, Port]; refine ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega⟩⟩
+                    have : b.portHi < a.portHi := by omega
+                    simp [this]
+
+private theorem subtractBoxList_mem (cur : List PolicyRangeKey) (b : PolicyRangeKey) (k : PolicyKey) :
+    (∃ r ∈ subtractBoxList cur b, rangeMatches r k = true) ↔
+      ((∃ a ∈ cur, rangeMatches a k = true) ∧ rangeMatches b k = false) := by
+  unfold subtractBoxList
+  constructor
+  · rintro ⟨r, hr, hmk⟩
+    rw [List.mem_flatMap] at hr
+    rcases hr with ⟨a, ha, hrb⟩
+    have ⟨hma, hnb⟩ := (boxMinus_mem a b k).mp ⟨r, hrb, hmk⟩
+    exact ⟨⟨a, ha, hma⟩, hnb⟩
+  · rintro ⟨⟨a, ha, hma⟩, hnb⟩
+    have ⟨r, hrb, hmk⟩ := (boxMinus_mem a b k).mpr ⟨hma, hnb⟩
+    exact ⟨r, List.mem_flatMap.mpr ⟨a, ha, hrb⟩, hmk⟩
+
+theorem subtractAll_mem (a : PolicyRangeKey) (blockers : List PolicyRangeKey) (k : PolicyKey) :
+    (∃ r ∈ subtractAll a blockers, rangeMatches r k = true) ↔
+      (rangeMatches a k = true ∧ ∀ b ∈ blockers, rangeMatches b k = false) := by
+  unfold subtractAll
+  suffices h : ∀ (bs : List PolicyRangeKey) (cur : List PolicyRangeKey),
+      (∃ r ∈ bs.foldl subtractBoxList cur, rangeMatches r k = true) ↔
+        ((∃ c ∈ cur, rangeMatches c k = true) ∧ ∀ b ∈ bs, rangeMatches b k = false) by
+    simpa using h blockers [a]
+  intro bs
+  induction bs with
+  | nil => intro cur; simp
+  | cons b rest ih =>
+    intro cur
+    simp only [List.foldl_cons, List.mem_cons, forall_eq_or_imp]
+    rw [ih (subtractBoxList cur b), subtractBoxList_mem]
+    exact and_assoc
+
+private theorem lookupRangeMap_append (xs ys : List (PolicyRangeKey × PolicyAction)) (k : PolicyKey) :
+    lookupRangeMap (xs ++ ys) k =
+      match lookupRangeMap xs k with
+      | some a => some a
+      | none => lookupRangeMap ys k := by
+  induction xs with
+  | nil => rfl
+  | cons hd tl ih =>
+    rcases hd with ⟨r, a⟩
+    simp only [List.cons_append, lookupRangeMap]
+    cases rangeMatches r k <;> simp [ih]
+
+private theorem lookupRangeMap_map_const (ps : List PolicyRangeKey) (act : PolicyAction) (k : PolicyKey) :
+    lookupRangeMap (ps.map (fun p => (p, act))) k =
+      if ∃ p ∈ ps, rangeMatches p k = true then some act else none := by
+  induction ps with
+  | nil => simp [lookupRangeMap]
+  | cons p tl ih =>
+    simp only [List.map_cons, lookupRangeMap, List.mem_cons, exists_eq_or_imp]
+    cases h : rangeMatches p k
+    · simp [ih]
+    · simp
+
+private theorem compileRangeSortedAux_correct
+    (rules : List PolicyRangeRule) (seen : List PolicyRangeKey)
+    (acc : List (PolicyRangeKey × PolicyAction)) (k : PolicyKey)
+    (hacc_none : (∀ b ∈ seen, rangeMatches b k = false) → lookupRangeMap acc k = none)
+    (hacc_some : (∃ b ∈ seen, rangeMatches b k = true) →
+      lookupRangeMap (compileRangeSortedAux rules seen acc) k = lookupRangeMap acc k) :
+    (∀ b ∈ seen, rangeMatches b k = false) →
+      lookupRangeMap (compileRangeSortedAux rules seen acc) k = evalRangeRulesSorted rules k := by
+  induction rules generalizing seen acc with
+  | nil =>
+    intro hseen
+    simp [compileRangeSortedAux, evalRangeRulesSorted, hacc_none hseen]
+  | cons r rest ih =>
+    intro hseen
+    unfold compileRangeSortedAux evalRangeRulesSorted
+    have hpieces : (∃ p ∈ subtractAll r.range seen, rangeMatches p k = true) ↔
+        rangeMatches r.range k = true := by
+      rw [subtractAll_mem]; exact ⟨And.left, fun h => ⟨h, hseen⟩⟩
+    have hstay : ∀ (rem : List PolicyRangeRule) (s : List PolicyRangeKey)
+        (a : List (PolicyRangeKey × PolicyAction)),
+        (∃ b ∈ s, rangeMatches b k = true) →
+          lookupRangeMap (compileRangeSortedAux rem s a) k = lookupRangeMap a k := by
+      intro rem
+      induction rem with
+      | nil => intro s a _; rfl
+      | cons r' rest' ihr =>
+        intro s a hhit
+        unfold compileRangeSortedAux
+        have hno : ¬ (∃ p ∈ subtractAll r'.range s, rangeMatches p k = true) := by
+          rw [subtractAll_mem]
+          rintro ⟨_, hall⟩
+          rcases hhit with ⟨b, hb, hmb⟩
+          have := hall b hb
+          rw [hmb] at this; cases this
+        have hstep : lookupRangeMap (match r'.action with
+            | .pass => a
+            | other => a ++ (subtractAll r'.range s).map (fun p => (p, other))) k = lookupRangeMap a k := by
+          cases r'.action with
+          | pass => rfl
+          | accept | deny =>
+            rw [lookupRangeMap_append, lookupRangeMap_map_const]
+            simp only [hno, ↓reduceIte]
+            cases lookupRangeMap a k <;> rfl
+        rw [ihr (s ++ [r'.range]) _ (by rcases hhit with ⟨b, hb, hmb⟩; exact ⟨b, List.mem_append_left _ hb, hmb⟩)]
+        exact hstep
+    cases hmr : rangeMatches r.range k
+    · -- r does not match k
+      have hno : ¬ (∃ p ∈ subtractAll r.range seen, rangeMatches p k = true) := by
+        rw [hpieces, hmr]; decide
+      have hseen' : ∀ b ∈ seen ++ [r.range], rangeMatches b k = false := by
+        intro b hb
+        rw [List.mem_append, List.mem_singleton] at hb
+        rcases hb with hb | rfl
+        · exact hseen b hb
+        · exact hmr
+      have hacc'_none : (∀ b ∈ seen ++ [r.range], rangeMatches b k = false) →
+          lookupRangeMap (match r.action with
+            | .pass => acc
+            | other => acc ++ (subtractAll r.range seen).map (fun p => (p, other))) k = none := by
+        intro _
+        cases r.action with
+        | pass => exact hacc_none hseen
+        | accept | deny =>
+          rw [lookupRangeMap_append, hacc_none hseen, lookupRangeMap_map_const]
+          simp [hno]
+      simpa [hmr] using ih (seen ++ [r.range]) _ hacc'_none (hstay rest (seen ++ [r.range]) _) hseen'
+    · -- r matches k: becomes the winner!
+      have hyes : ∃ p ∈ subtractAll r.range seen, rangeMatches p k = true := hpieces.mpr hmr
+      have hhit' : ∃ b ∈ seen ++ [r.range], rangeMatches b k = true :=
+        ⟨r.range, List.mem_append_right _ (List.mem_singleton.mpr rfl), hmr⟩
+      rw [hstay rest (seen ++ [r.range]) _ hhit']
+      cases r.action with
+      | pass => simpa [hmr] using hacc_none hseen
+      | accept =>
+        rw [lookupRangeMap_append, hacc_none hseen, lookupRangeMap_map_const]
+        simp [hyes]
+      | deny =>
+        rw [lookupRangeMap_append, hacc_none hseen, lookupRangeMap_map_const]
+        simp [hyes]
+/-- Main range-policy compilation theorem: compiling precedence-sorted 4D range rules via
+    `boxMinus` into a disjoint `pipapo` interval verdict map evaluates identically to
+    `evalRangeRulesSorted` for every packet (including `Pass` hole-punching). -/
+theorem compileRangeSorted_correct (rules : List PolicyRangeRule) (k : PolicyKey) :
+    lookupRangeMap (compileRangeSorted rules) k = evalRangeRulesSorted rules k := by
+  unfold compileRangeSorted
+  exact compileRangeSortedAux_correct rules [] [] k
+    (fun _ => rfl)
+    (fun ⟨_, hb, _⟩ => nomatch hb)
+    (fun _ hb => nomatch hb)
+
 end XProxy

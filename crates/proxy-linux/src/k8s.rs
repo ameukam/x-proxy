@@ -3175,49 +3175,218 @@ pub fn exec_kubeconfig_credential(
 
 /// Pod, NetworkPolicy (`networking.k8s.io/v1`), and ClusterNetworkPolicy
 /// (`policy.networking.k8s.io/v1beta1`) store compiling into `proxy_core::PolicySnapshot`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MatchOperator {
+    In,
+    NotIn,
+    Exists,
+    DoesNotExist,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LabelRequirement {
+    pub key: String,
+    pub op: MatchOperator,
+    pub values: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LabelSelector {
+    pub match_labels: BTreeMap<String, String>,
+    pub match_expressions: Vec<LabelRequirement>,
+}
+
+impl LabelSelector {
+    pub fn from_labels(match_labels: BTreeMap<String, String>) -> Self {
+        Self {
+            match_labels,
+            match_expressions: Vec::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.match_labels.is_empty() && self.match_expressions.is_empty()
+    }
+
+    pub fn matches(&self, labels: &BTreeMap<String, String>) -> bool {
+        if !self.match_labels.iter().all(|(k, v)| labels.get(k) == Some(v)) {
+            return false;
+        }
+        for req in &self.match_expressions {
+            let val = labels.get(&req.key);
+            let ok = match req.op {
+                MatchOperator::In => val.is_some_and(|v| req.values.iter().any(|x| x == v)),
+                MatchOperator::NotIn => val.is_none_or(|v| !req.values.iter().any(|x| x == v)),
+                MatchOperator::Exists => val.is_some(),
+                MatchOperator::DoesNotExist => val.is_none(),
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn parse_label_selector(sel: &serde_json::Value) -> Option<LabelSelector> {
+    let mut match_labels = BTreeMap::new();
+    if let Some(obj) = sel["matchLabels"].as_object() {
+        for (k, val) in obj {
+            match_labels.insert(k.clone(), val.as_str()?.to_string());
+        }
+    }
+    let mut match_expressions = Vec::new();
+    if let Some(arr) = sel["matchExpressions"].as_array() {
+        for item in arr {
+            let key = item["key"].as_str()?.to_string();
+            let op = match item["operator"].as_str()? {
+                "In" => MatchOperator::In,
+                "NotIn" => MatchOperator::NotIn,
+                "Exists" => MatchOperator::Exists,
+                "DoesNotExist" => MatchOperator::DoesNotExist,
+                _ => return None,
+            };
+            let values = item["values"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            match_expressions.push(LabelRequirement { key, op, values });
+        }
+    }
+    Some(LabelSelector {
+        match_labels,
+        match_expressions,
+    })
+}
+
+fn parse_cidr_range_v4(s: &str) -> Option<(u32, u32)> {
+    let (ip_s, pfx_s) = s.split_once('/')?;
+    let ip = u32::from(ip_s.parse::<std::net::Ipv4Addr>().ok()?);
+    let pfx: u32 = pfx_s.parse().ok()?;
+    if pfx > 32 {
+        return None;
+    }
+    let mask = if pfx == 0 { 0u32 } else { !0u32 << (32 - pfx) };
+    let lo = ip & mask;
+    let hi = lo | !mask;
+    Some((lo, hi))
+}
+
+fn parse_cidr_range_v6(s: &str) -> Option<(u128, u128)> {
+    let (ip_s, pfx_s) = s.split_once('/')?;
+    let ip = u128::from(ip_s.parse::<std::net::Ipv6Addr>().ok()?);
+    let pfx: u32 = pfx_s.parse().ok()?;
+    if pfx > 128 {
+        return None;
+    }
+    let mask = if pfx == 0 { 0u128 } else { !0u128 << (128 - pfx) };
+    let lo = ip & mask;
+    let hi = lo | !mask;
+    Some((lo, hi))
+}
+
+fn subtract_intervals_v4(lo: u32, hi: u32, excepts: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut cur = vec![(lo, hi)];
+    for &(elo, ehi) in excepts {
+        let mut next = Vec::with_capacity(cur.len());
+        for (alo, ahi) in cur {
+            if ahi < elo || ehi < alo {
+                next.push((alo, ahi));
+            } else {
+                if alo < elo {
+                    next.push((alo, elo - 1));
+                }
+                if ehi < ahi {
+                    next.push((ehi + 1, ahi));
+                }
+            }
+        }
+        cur = next;
+    }
+    cur
+}
+
+fn subtract_intervals_v6(lo: u128, hi: u128, excepts: &[(u128, u128)]) -> Vec<(u128, u128)> {
+    let mut cur = vec![(lo, hi)];
+    for &(elo, ehi) in excepts {
+        let mut next = Vec::with_capacity(cur.len());
+        for (alo, ahi) in cur {
+            if ahi < elo || ehi < alo {
+                next.push((alo, ahi));
+            } else {
+                if alo < elo {
+                    next.push((alo, elo - 1));
+                }
+                if ehi < ahi {
+                    next.push((ehi + 1, ahi));
+                }
+            }
+        }
+        cur = next;
+    }
+    cur
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PolicyPod {
     pub namespace: String,
     pub labels: BTreeMap<String, String>,
     pub ip_v4: Option<u32>,
     pub ip_v6: Option<u128>,
+    /// Container named ports `(name, proto) -> containerPort` for named-port policy resolution.
+    pub named_ports: BTreeMap<(String, u8), u16>,
 }
 
-#[derive(Clone, Debug)]
-pub struct PolicyPortSpec {
-    pub proto: Proto,
-    pub port: u16,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PolicyPortMatch {
+    Any,
+    Range { proto: Proto, start: u16, end: u16 },
+    Named { proto: Proto, name: String },
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct PolicyPeerSelector {
-    /// `None` => same namespace as the NetworkPolicy; `Some(sel)` => match any namespace via `namespace_matches`.
-    pub ns_selector: Option<BTreeMap<String, String>>,
-    pub pod_selector: BTreeMap<String, String>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PolicyPeer {
+    Pods {
+        /// `None` => same namespace as the NetworkPolicy (or all namespaces for CNP);
+        /// `Some(sel)` => match namespace labels via `namespace_matches`.
+        ns_selector: Option<LabelSelector>,
+        pod_selector: LabelSelector,
+    },
+    IpBlockV4 {
+        lo: u32,
+        hi: u32,
+        except: Vec<(u32, u32)>,
+    },
+    IpBlockV6 {
+        lo: u128,
+        hi: u128,
+        except: Vec<(u128, u128)>,
+    },
+    AnyIp,
 }
 
 #[derive(Clone, Debug)]
 pub struct K8sNetworkPolicySpec {
     pub namespace: String,
-    pub pod_selector: BTreeMap<String, String>,
+    pub pod_selector: LabelSelector,
     pub isolate_ingress: bool,
     pub isolate_egress: bool,
-    pub allow_ingress: Vec<(PolicyPeerSelector, PolicyPortSpec)>,
-    pub allow_egress: Vec<(PolicyPeerSelector, PolicyPortSpec)>,
+    pub allow_ingress: Vec<(PolicyPeer, PolicyPortMatch)>,
+    pub allow_egress: Vec<(PolicyPeer, PolicyPortMatch)>,
 }
 
 #[derive(Clone, Debug)]
 pub struct K8sClusterNetworkPolicySpec {
     pub tier: proxy_core::PolicyTier,
     pub priority: u16,
-    pub subject_ns_selector: Option<BTreeMap<String, String>>,
-    pub subject_selector: BTreeMap<String, String>,
+    pub subject_ns_selector: Option<LabelSelector>,
+    pub subject_selector: LabelSelector,
     pub direction: proxy_core::PolicyDirection,
-    pub peer_ns_selector: Option<BTreeMap<String, String>>,
-    pub peer_selector: BTreeMap<String, String>,
-    pub port: PolicyPortSpec,
+    pub peer: PolicyPeer,
+    pub port: PolicyPortMatch,
     pub action: proxy_core::PolicyAction,
 }
+
 #[derive(Clone, Debug, Default)]
 pub struct PolicyStore {
     pub namespaces: BTreeMap<String, BTreeMap<String, String>>,
@@ -3226,93 +3395,404 @@ pub struct PolicyStore {
     pub cluster_policies: BTreeMap<String, K8sClusterNetworkPolicySpec>,
 }
 
-fn labels_match(selector: &BTreeMap<String, String>, labels: &BTreeMap<String, String>) -> bool {
-    selector.iter().all(|(k, v)| labels.get(k) == Some(v))
-}
-
-impl PolicyStore {
-    pub fn compile_snapshot(&self) -> proxy_core::PolicySnapshot {
-        let mut rules = Vec::new();
-        let mut isolated_egress = Vec::new();
-        let mut isolated_ingress = Vec::new();
-
-        for np in self.network_policies.values() {
-            let selected: Vec<u32> = self
-                .pods
-                .values()
-                .filter(|p| p.namespace == np.namespace && labels_match(&np.pod_selector, &p.labels))
-                .filter_map(|p| p.ip_v4)
-                .collect();
-            if np.isolate_ingress {
-                isolated_ingress.extend(selected.iter().copied());
+fn push_policy_rule_v4(
+    rules: &mut Vec<proxy_core::PolicyRule>,
+    range_rules: &mut Vec<proxy_core::PolicyRangeRule>,
+    tier: proxy_core::PolicyTier,
+    direction: proxy_core::PolicyDirection,
+    priority: u16,
+    action: proxy_core::PolicyAction,
+    dst_lo: u32,
+    dst_hi: u32,
+    src_lo: u32,
+    src_hi: u32,
+    port: &PolicyPortMatch,
+    dst_pod: Option<&PolicyPod>,
+) {
+    match port {
+        PolicyPortMatch::Any => {
+            range_rules.push(proxy_core::PolicyRangeRule {
+                tier,
+                direction,
+                priority,
+                range: proxy_core::PolicyRangeKey {
+                    dst_lo,
+                    dst_hi,
+                    src_lo,
+                    src_hi,
+                    proto_lo: 0,
+                    proto_hi: 255,
+                    port_lo: 0,
+                    port_hi: 65535,
+                },
+                action,
+            });
+        }
+        PolicyPortMatch::Range { proto, start, end } => {
+            if dst_lo == dst_hi && src_lo == src_hi && start == end {
+                rules.push(proxy_core::PolicyRule {
+                    tier,
+                    direction,
+                    priority,
+                    key: proxy_core::PolicyKey {
+                        dst_ip: dst_lo,
+                        src_ip: src_lo,
+                        proto: *proto,
+                        dst_port: *start,
+                    },
+                    action,
+                });
+            } else {
+                let p = proxy_core::proto_to_u8(*proto);
+                range_rules.push(proxy_core::PolicyRangeRule {
+                    tier,
+                    direction,
+                    priority,
+                    range: proxy_core::PolicyRangeKey {
+                        dst_lo,
+                        dst_hi,
+                        src_lo,
+                        src_hi,
+                        proto_lo: p,
+                        proto_hi: p,
+                        port_lo: *start,
+                        port_hi: *end,
+                    },
+                    action,
+                });
             }
-            if np.isolate_egress {
-                isolated_egress.extend(selected.iter().copied());
-            }
-            for (peer_sel, port) in &np.allow_ingress {
-                let peers: Vec<u32> = self
-                    .pods
-                    .values()
-                    .filter(|p| {
-                        let ns_ok = match &peer_sel.ns_selector {
-                            None => p.namespace == np.namespace,
-                            Some(nsel) => self.namespace_matches(&p.namespace, nsel),
-                        };
-                        ns_ok && labels_match(&peer_sel.pod_selector, &p.labels)
-                    })
-                    .filter_map(|p| p.ip_v4)
-                    .collect();
-                for &dst_ip in &selected {
-                    for &src_ip in &peers {
+        }
+        PolicyPortMatch::Named { proto, name } => {
+            if let Some(pod) = dst_pod {
+                if let Some(&resolved) = pod.named_ports.get(&(name.clone(), proxy_core::proto_to_u8(*proto))) {
+                    if dst_lo == dst_hi && src_lo == src_hi {
                         rules.push(proxy_core::PolicyRule {
-                            tier: proxy_core::PolicyTier::NetworkPolicy,
-                            direction: proxy_core::PolicyDirection::Ingress,
-                            priority: 0,
+                            tier,
+                            direction,
+                            priority,
                             key: proxy_core::PolicyKey {
-                                dst_ip,
-                                src_ip,
-                                proto: port.proto,
-                                dst_port: port.port,
+                                dst_ip: dst_lo,
+                                src_ip: src_lo,
+                                proto: *proto,
+                                dst_port: resolved,
                             },
-                            action: proxy_core::PolicyAction::Accept,
+                            action,
                         });
-                    }
-                }
-            }
-            for (peer_sel, port) in &np.allow_egress {
-                let peers: Vec<u32> = self
-                    .pods
-                    .values()
-                    .filter(|p| {
-                        let ns_ok = match &peer_sel.ns_selector {
-                            None => p.namespace == np.namespace,
-                            Some(nsel) => self.namespace_matches(&p.namespace, nsel),
-                        };
-                        ns_ok && labels_match(&peer_sel.pod_selector, &p.labels)
-                    })
-                    .filter_map(|p| p.ip_v4)
-                    .collect();
-                for &src_ip in &selected {
-                    for &dst_ip in &peers {
-                        rules.push(proxy_core::PolicyRule {
-                            tier: proxy_core::PolicyTier::NetworkPolicy,
-                            direction: proxy_core::PolicyDirection::Egress,
-                            priority: 0,
-                            key: proxy_core::PolicyKey {
-                                dst_ip,
-                                src_ip,
-                                proto: port.proto,
-                                dst_port: port.port,
+                    } else {
+                        let p = proxy_core::proto_to_u8(*proto);
+                        range_rules.push(proxy_core::PolicyRangeRule {
+                            tier,
+                            direction,
+                            priority,
+                            range: proxy_core::PolicyRangeKey {
+                                dst_lo,
+                                dst_hi,
+                                src_lo,
+                                src_hi,
+                                proto_lo: p,
+                                proto_hi: p,
+                                port_lo: resolved,
+                                port_hi: resolved,
                             },
-                            action: proxy_core::PolicyAction::Accept,
+                            action,
                         });
                     }
                 }
             }
         }
+    }
+}
+
+fn push_policy_rule_v6(
+    rules: &mut Vec<proxy_core::PolicyRule128>,
+    range_rules: &mut Vec<proxy_core::PolicyRangeRule128>,
+    tier: proxy_core::PolicyTier,
+    direction: proxy_core::PolicyDirection,
+    priority: u16,
+    action: proxy_core::PolicyAction,
+    dst_lo: u128,
+    dst_hi: u128,
+    src_lo: u128,
+    src_hi: u128,
+    port: &PolicyPortMatch,
+    dst_pod: Option<&PolicyPod>,
+) {
+    match port {
+        PolicyPortMatch::Any => {
+            range_rules.push(proxy_core::PolicyRangeRule128 {
+                tier,
+                direction,
+                priority,
+                range: proxy_core::PolicyRangeKey128 {
+                    dst_lo,
+                    dst_hi,
+                    src_lo,
+                    src_hi,
+                    proto_lo: 0,
+                    proto_hi: 255,
+                    port_lo: 0,
+                    port_hi: 65535,
+                },
+                action,
+            });
+        }
+        PolicyPortMatch::Range { proto, start, end } => {
+            if dst_lo == dst_hi && src_lo == src_hi && start == end {
+                rules.push(proxy_core::PolicyRule128 {
+                    tier,
+                    direction,
+                    priority,
+                    key: proxy_core::PolicyKey128 {
+                        dst_ip: dst_lo,
+                        src_ip: src_lo,
+                        proto: *proto,
+                        dst_port: *start,
+                    },
+                    action,
+                });
+            } else {
+                let p = proxy_core::proto_to_u8(*proto);
+                range_rules.push(proxy_core::PolicyRangeRule128 {
+                    tier,
+                    direction,
+                    priority,
+                    range: proxy_core::PolicyRangeKey128 {
+                        dst_lo,
+                        dst_hi,
+                        src_lo,
+                        src_hi,
+                        proto_lo: p,
+                        proto_hi: p,
+                        port_lo: *start,
+                        port_hi: *end,
+                    },
+                    action,
+                });
+            }
+        }
+        PolicyPortMatch::Named { proto, name } => {
+            if let Some(pod) = dst_pod {
+                if let Some(&resolved) = pod.named_ports.get(&(name.clone(), proxy_core::proto_to_u8(*proto))) {
+                    if dst_lo == dst_hi && src_lo == src_hi {
+                        rules.push(proxy_core::PolicyRule128 {
+                            tier,
+                            direction,
+                            priority,
+                            key: proxy_core::PolicyKey128 {
+                                dst_ip: dst_lo,
+                                src_ip: src_lo,
+                                proto: *proto,
+                                dst_port: resolved,
+                            },
+                            action,
+                        });
+                    } else {
+                        let p = proxy_core::proto_to_u8(*proto);
+                        range_rules.push(proxy_core::PolicyRangeRule128 {
+                            tier,
+                            direction,
+                            priority,
+                            range: proxy_core::PolicyRangeKey128 {
+                                dst_lo,
+                                dst_hi,
+                                src_lo,
+                                src_hi,
+                                proto_lo: p,
+                                proto_hi: p,
+                                port_lo: resolved,
+                                port_hi: resolved,
+                            },
+                            action,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl PolicyStore {
+    fn emit_peer_v4(
+        &self,
+        rules: &mut Vec<proxy_core::PolicyRule>,
+        range_rules: &mut Vec<proxy_core::PolicyRangeRule>,
+        tier: proxy_core::PolicyTier,
+        direction: proxy_core::PolicyDirection,
+        priority: u16,
+        action: proxy_core::PolicyAction,
+        default_ns: Option<&str>,
+        subjects: &[(&PolicyPod, u32)],
+        peer: &PolicyPeer,
+        port: &PolicyPortMatch,
+    ) {
+        match peer {
+            PolicyPeer::Pods { ns_selector, pod_selector } => {
+                let peers: Vec<(&PolicyPod, u32)> = self
+                    .pods
+                    .values()
+                    .filter(|p| {
+                        let ns_ok = match ns_selector {
+                            None => default_ns.is_none_or(|dns| p.namespace == dns),
+                            Some(nsel) => self.namespace_matches(&p.namespace, nsel),
+                        };
+                        ns_ok && pod_selector.matches(&p.labels)
+                    })
+                    .filter_map(|p| p.ip_v4.map(|ip| (p, ip)))
+                    .collect();
+                for &(subj_pod, subj_ip) in subjects {
+                    for &(peer_pod, peer_ip) in &peers {
+                        let (dst_ip, src_ip, dst_pod) = match direction {
+                            proxy_core::PolicyDirection::Ingress => (subj_ip, peer_ip, Some(subj_pod)),
+                            proxy_core::PolicyDirection::Egress => (peer_ip, subj_ip, Some(peer_pod)),
+                        };
+                        push_policy_rule_v4(
+                            rules, range_rules, tier, direction, priority, action,
+                            dst_ip, dst_ip, src_ip, src_ip, port, dst_pod,
+                        );
+                    }
+                }
+            }
+            PolicyPeer::IpBlockV4 { lo, hi, except } => {
+                let intervals = subtract_intervals_v4(*lo, *hi, except);
+                for &(subj_pod, subj_ip) in subjects {
+                    for &(plo, phi) in &intervals {
+                        let (dst_lo, dst_hi, src_lo, src_hi, dst_pod) = match direction {
+                            proxy_core::PolicyDirection::Ingress => (subj_ip, subj_ip, plo, phi, Some(subj_pod)),
+                            proxy_core::PolicyDirection::Egress => (plo, phi, subj_ip, subj_ip, None),
+                        };
+                        push_policy_rule_v4(
+                            rules, range_rules, tier, direction, priority, action,
+                            dst_lo, dst_hi, src_lo, src_hi, port, dst_pod,
+                        );
+                    }
+                }
+            }
+            PolicyPeer::IpBlockV6 { .. } => {}
+            PolicyPeer::AnyIp => {
+                for &(subj_pod, subj_ip) in subjects {
+                    let (dst_lo, dst_hi, src_lo, src_hi, dst_pod) = match direction {
+                        proxy_core::PolicyDirection::Ingress => (subj_ip, subj_ip, 0, u32::MAX, Some(subj_pod)),
+                        proxy_core::PolicyDirection::Egress => (0, u32::MAX, subj_ip, subj_ip, None),
+                    };
+                    push_policy_rule_v4(
+                        rules, range_rules, tier, direction, priority, action,
+                        dst_lo, dst_hi, src_lo, src_hi, port, dst_pod,
+                    );
+                }
+            }
+        }
+    }
+
+    fn emit_peer_v6(
+        &self,
+        rules: &mut Vec<proxy_core::PolicyRule128>,
+        range_rules: &mut Vec<proxy_core::PolicyRangeRule128>,
+        tier: proxy_core::PolicyTier,
+        direction: proxy_core::PolicyDirection,
+        priority: u16,
+        action: proxy_core::PolicyAction,
+        default_ns: Option<&str>,
+        subjects: &[(&PolicyPod, u128)],
+        peer: &PolicyPeer,
+        port: &PolicyPortMatch,
+    ) {
+        match peer {
+            PolicyPeer::Pods { ns_selector, pod_selector } => {
+                let peers: Vec<(&PolicyPod, u128)> = self
+                    .pods
+                    .values()
+                    .filter(|p| {
+                        let ns_ok = match ns_selector {
+                            None => default_ns.is_none_or(|dns| p.namespace == dns),
+                            Some(nsel) => self.namespace_matches(&p.namespace, nsel),
+                        };
+                        ns_ok && pod_selector.matches(&p.labels)
+                    })
+                    .filter_map(|p| p.ip_v6.map(|ip| (p, ip)))
+                    .collect();
+                for &(subj_pod, subj_ip) in subjects {
+                    for &(peer_pod, peer_ip) in &peers {
+                        let (dst_ip, src_ip, dst_pod) = match direction {
+                            proxy_core::PolicyDirection::Ingress => (subj_ip, peer_ip, Some(subj_pod)),
+                            proxy_core::PolicyDirection::Egress => (peer_ip, subj_ip, Some(peer_pod)),
+                        };
+                        push_policy_rule_v6(
+                            rules, range_rules, tier, direction, priority, action,
+                            dst_ip, dst_ip, src_ip, src_ip, port, dst_pod,
+                        );
+                    }
+                }
+            }
+            PolicyPeer::IpBlockV6 { lo, hi, except } => {
+                let intervals = subtract_intervals_v6(*lo, *hi, except);
+                for &(subj_pod, subj_ip) in subjects {
+                    for &(plo, phi) in &intervals {
+                        let (dst_lo, dst_hi, src_lo, src_hi, dst_pod) = match direction {
+                            proxy_core::PolicyDirection::Ingress => (subj_ip, subj_ip, plo, phi, Some(subj_pod)),
+                            proxy_core::PolicyDirection::Egress => (plo, phi, subj_ip, subj_ip, None),
+                        };
+                        push_policy_rule_v6(
+                            rules, range_rules, tier, direction, priority, action,
+                            dst_lo, dst_hi, src_lo, src_hi, port, dst_pod,
+                        );
+                    }
+                }
+            }
+            PolicyPeer::IpBlockV4 { .. } => {}
+            PolicyPeer::AnyIp => {
+                for &(subj_pod, subj_ip) in subjects {
+                    let (dst_lo, dst_hi, src_lo, src_hi, dst_pod) = match direction {
+                        proxy_core::PolicyDirection::Ingress => (subj_ip, subj_ip, 0, u128::MAX, Some(subj_pod)),
+                        proxy_core::PolicyDirection::Egress => (0, u128::MAX, subj_ip, subj_ip, None),
+                    };
+                    push_policy_rule_v6(
+                        rules, range_rules, tier, direction, priority, action,
+                        dst_lo, dst_hi, src_lo, src_hi, port, dst_pod,
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn compile_snapshot(&self) -> proxy_core::PolicySnapshot {
+        let mut rules = Vec::new();
+        let mut range_rules = Vec::new();
+        let mut isolated_egress = Vec::new();
+        let mut isolated_ingress = Vec::new();
+
+        for np in self.network_policies.values() {
+            let selected: Vec<(&PolicyPod, u32)> = self
+                .pods
+                .values()
+                .filter(|p| p.namespace == np.namespace && np.pod_selector.matches(&p.labels))
+                .filter_map(|p| p.ip_v4.map(|ip| (p, ip)))
+                .collect();
+            if np.isolate_ingress {
+                isolated_ingress.extend(selected.iter().map(|&(_, ip)| ip));
+            }
+            if np.isolate_egress {
+                isolated_egress.extend(selected.iter().map(|&(_, ip)| ip));
+            }
+            for (peer, port) in &np.allow_ingress {
+                self.emit_peer_v4(
+                    &mut rules, &mut range_rules,
+                    proxy_core::PolicyTier::NetworkPolicy, proxy_core::PolicyDirection::Ingress,
+                    0, proxy_core::PolicyAction::Accept, Some(&np.namespace),
+                    &selected, peer, port,
+                );
+            }
+            for (peer, port) in &np.allow_egress {
+                self.emit_peer_v4(
+                    &mut rules, &mut range_rules,
+                    proxy_core::PolicyTier::NetworkPolicy, proxy_core::PolicyDirection::Egress,
+                    0, proxy_core::PolicyAction::Accept, Some(&np.namespace),
+                    &selected, peer, port,
+                );
+            }
+        }
 
         for cnp in self.cluster_policies.values() {
-            let subjects: Vec<u32> = self
+            let subjects: Vec<(&PolicyPod, u32)> = self
                 .pods
                 .values()
                 .filter(|p| {
@@ -3320,46 +3800,20 @@ impl PolicyStore {
                         .subject_ns_selector
                         .as_ref()
                         .is_none_or(|nsel| self.namespace_matches(&p.namespace, nsel));
-                    ns_ok && labels_match(&cnp.subject_selector, &p.labels)
+                    ns_ok && cnp.subject_selector.matches(&p.labels)
                 })
-                .filter_map(|p| p.ip_v4)
+                .filter_map(|p| p.ip_v4.map(|ip| (p, ip)))
                 .collect();
-            let peers: Vec<u32> = self
-                .pods
-                .values()
-                .filter(|p| {
-                    let ns_ok = cnp
-                        .peer_ns_selector
-                        .as_ref()
-                        .is_none_or(|nsel| self.namespace_matches(&p.namespace, nsel));
-                    ns_ok && labels_match(&cnp.peer_selector, &p.labels)
-                })
-                .filter_map(|p| p.ip_v4)
-                .collect();
-            for &subj in &subjects {
-                for &peer in &peers {
-                    let (dst_ip, src_ip) = match cnp.direction {
-                        proxy_core::PolicyDirection::Ingress => (subj, peer),
-                        proxy_core::PolicyDirection::Egress => (peer, subj),
-                    };
-                    rules.push(proxy_core::PolicyRule {
-                        tier: cnp.tier,
-                        direction: cnp.direction,
-                        priority: cnp.priority,
-                        key: proxy_core::PolicyKey {
-                            dst_ip,
-                            src_ip,
-                            proto: cnp.port.proto,
-                            dst_port: cnp.port.port,
-                        },
-                        action: cnp.action,
-                    });
-                }
-            }
+            self.emit_peer_v4(
+                &mut rules, &mut range_rules,
+                cnp.tier, cnp.direction, cnp.priority, cnp.action, None,
+                &subjects, &cnp.peer, &cnp.port,
+            );
         }
 
         proxy_core::PolicySnapshot {
             rules,
+            range_rules,
             isolated_egress,
             isolated_ingress,
         }
@@ -3368,76 +3822,43 @@ impl PolicyStore {
     /// Compiles IPv6 pods, NetworkPolicies, and ClusterNetworkPolicies into `PolicySnapshot128`.
     pub fn compile_snapshot_v6(&self) -> proxy_core::PolicySnapshot128 {
         let mut rules = Vec::new();
+        let mut range_rules = Vec::new();
         let mut isolated_egress = Vec::new();
         let mut isolated_ingress = Vec::new();
 
         for np in self.network_policies.values() {
-            let selected: Vec<u128> = self
+            let selected: Vec<(&PolicyPod, u128)> = self
                 .pods
                 .values()
-                .filter(|p| p.namespace == np.namespace && labels_match(&np.pod_selector, &p.labels))
-                .filter_map(|p| p.ip_v6)
+                .filter(|p| p.namespace == np.namespace && np.pod_selector.matches(&p.labels))
+                .filter_map(|p| p.ip_v6.map(|ip| (p, ip)))
                 .collect();
             if np.isolate_ingress {
-                isolated_ingress.extend(selected.iter().copied());
+                isolated_ingress.extend(selected.iter().map(|&(_, ip)| ip));
             }
             if np.isolate_egress {
-                isolated_egress.extend(selected.iter().copied());
+                isolated_egress.extend(selected.iter().map(|&(_, ip)| ip));
             }
-            for (peer_sel, port) in &np.allow_ingress {
-                let peers: Vec<u128> = self
-                    .pods
-                    .values()
-                    .filter(|p| {
-                        let ns_ok = match &peer_sel.ns_selector {
-                            None => p.namespace == np.namespace,
-                            Some(nsel) => self.namespace_matches(&p.namespace, nsel),
-                        };
-                        ns_ok && labels_match(&peer_sel.pod_selector, &p.labels)
-                    })
-                    .filter_map(|p| p.ip_v6)
-                    .collect();
-                for &dst_ip in &selected {
-                    for &src_ip in &peers {
-                        rules.push(proxy_core::PolicyRule128 {
-                            tier: proxy_core::PolicyTier::NetworkPolicy,
-                            direction: proxy_core::PolicyDirection::Ingress,
-                            priority: 0,
-                            key: proxy_core::PolicyKey128 { dst_ip, src_ip, proto: port.proto, dst_port: port.port },
-                            action: proxy_core::PolicyAction::Accept,
-                        });
-                    }
-                }
+            for (peer, port) in &np.allow_ingress {
+                self.emit_peer_v6(
+                    &mut rules, &mut range_rules,
+                    proxy_core::PolicyTier::NetworkPolicy, proxy_core::PolicyDirection::Ingress,
+                    0, proxy_core::PolicyAction::Accept, Some(&np.namespace),
+                    &selected, peer, port,
+                );
             }
-            for (peer_sel, port) in &np.allow_egress {
-                let peers: Vec<u128> = self
-                    .pods
-                    .values()
-                    .filter(|p| {
-                        let ns_ok = match &peer_sel.ns_selector {
-                            None => p.namespace == np.namespace,
-                            Some(nsel) => self.namespace_matches(&p.namespace, nsel),
-                        };
-                        ns_ok && labels_match(&peer_sel.pod_selector, &p.labels)
-                    })
-                    .filter_map(|p| p.ip_v6)
-                    .collect();
-                for &src_ip in &selected {
-                    for &dst_ip in &peers {
-                        rules.push(proxy_core::PolicyRule128 {
-                            tier: proxy_core::PolicyTier::NetworkPolicy,
-                            direction: proxy_core::PolicyDirection::Egress,
-                            priority: 0,
-                            key: proxy_core::PolicyKey128 { dst_ip, src_ip, proto: port.proto, dst_port: port.port },
-                            action: proxy_core::PolicyAction::Accept,
-                        });
-                    }
-                }
+            for (peer, port) in &np.allow_egress {
+                self.emit_peer_v6(
+                    &mut rules, &mut range_rules,
+                    proxy_core::PolicyTier::NetworkPolicy, proxy_core::PolicyDirection::Egress,
+                    0, proxy_core::PolicyAction::Accept, Some(&np.namespace),
+                    &selected, peer, port,
+                );
             }
         }
 
         for cnp in self.cluster_policies.values() {
-            let subjects: Vec<u128> = self
+            let subjects: Vec<(&PolicyPod, u128)> = self
                 .pods
                 .values()
                 .filter(|p| {
@@ -3445,45 +3866,25 @@ impl PolicyStore {
                         .subject_ns_selector
                         .as_ref()
                         .is_none_or(|nsel| self.namespace_matches(&p.namespace, nsel));
-                    ns_ok && labels_match(&cnp.subject_selector, &p.labels)
+                    ns_ok && cnp.subject_selector.matches(&p.labels)
                 })
-                .filter_map(|p| p.ip_v6)
+                .filter_map(|p| p.ip_v6.map(|ip| (p, ip)))
                 .collect();
-            let peers: Vec<u128> = self
-                .pods
-                .values()
-                .filter(|p| {
-                    let ns_ok = cnp
-                        .peer_ns_selector
-                        .as_ref()
-                        .is_none_or(|nsel| self.namespace_matches(&p.namespace, nsel));
-                    ns_ok && labels_match(&cnp.peer_selector, &p.labels)
-                })
-                .filter_map(|p| p.ip_v6)
-                .collect();
-            for &subj in &subjects {
-                for &peer in &peers {
-                    let (dst_ip, src_ip) = match cnp.direction {
-                        proxy_core::PolicyDirection::Ingress => (subj, peer),
-                        proxy_core::PolicyDirection::Egress => (peer, subj),
-                    };
-                    rules.push(proxy_core::PolicyRule128 {
-                        tier: cnp.tier,
-                        direction: cnp.direction,
-                        priority: cnp.priority,
-                        key: proxy_core::PolicyKey128 { dst_ip, src_ip, proto: cnp.port.proto, dst_port: cnp.port.port },
-                        action: cnp.action,
-                    });
-                }
-            }
+            self.emit_peer_v6(
+                &mut rules, &mut range_rules,
+                cnp.tier, cnp.direction, cnp.priority, cnp.action, None,
+                &subjects, &cnp.peer, &cnp.port,
+            );
         }
 
         proxy_core::PolicySnapshot128 {
             rules,
+            range_rules,
             isolated_egress,
             isolated_ingress,
         }
     }
+
     /// Ingests a Kubernetes `v1.Namespace` JSON object (`ADDED`/`MODIFIED`/`DELETED`) for
     /// `namespaceSelector` evaluation in `NetworkPolicy` and `ClusterNetworkPolicy`.
     pub fn apply_namespace_json(&mut self, event: &str, v: &serde_json::Value) {
@@ -3506,13 +3907,13 @@ impl PolicyStore {
     }
 
     /// Returns true if namespace `ns` has labels matching `ns_selector`.
-    pub fn namespace_matches(&self, ns: &str, ns_selector: &BTreeMap<String, String>) -> bool {
+    pub fn namespace_matches(&self, ns: &str, ns_selector: &LabelSelector) -> bool {
         if ns_selector.is_empty() {
             return true;
         }
         self.namespaces
             .get(ns)
-            .is_some_and(|labels| labels_match(ns_selector, labels))
+            .is_some_and(|labels| ns_selector.matches(labels))
     }
 
     /// Ingests a Kubernetes `v1.Pod` JSON object (`ADDED`/`MODIFIED`/`DELETED`).
@@ -3554,6 +3955,25 @@ impl PolicyStore {
                 }
             }
         }
+        let mut named_ports = BTreeMap::new();
+        if let Some(containers) = v["spec"]["containers"].as_array() {
+            for c in containers {
+                if let Some(ports) = c["ports"].as_array() {
+                    for p in ports {
+                        if let (Some(pname), Some(cport)) =
+                            (p["name"].as_str(), p["containerPort"].as_u64())
+                        {
+                            let proto = match p["protocol"].as_str().unwrap_or("TCP") {
+                                "UDP" => Proto::Udp,
+                                "SCTP" => Proto::Sctp,
+                                _ => Proto::Tcp,
+                            };
+                            named_ports.insert((pname.to_string(), proxy_core::proto_to_u8(proto)), cport as u16);
+                        }
+                    }
+                }
+            }
+        }
         self.pods.insert(
             key,
             PolicyPod {
@@ -3561,6 +3981,7 @@ impl PolicyStore {
                 labels,
                 ip_v4,
                 ip_v6,
+                named_ports,
             },
         );
     }
@@ -3576,62 +3997,85 @@ impl PolicyStore {
             self.network_policies.remove(&key);
             return;
         }
-        let parse_selector = |sel: &serde_json::Value| -> Option<BTreeMap<String, String>> {
-            if sel["matchExpressions"]
-                .as_array()
-                .is_some_and(|a| !a.is_empty())
-            {
+        let parse_peer = |peer: &serde_json::Value| -> Option<PolicyPeer> {
+            if let Some(ib) = peer.get("ipBlock") {
+                let cidr = ib["cidr"].as_str()?;
+                if let Some((lo, hi)) = parse_cidr_range_v4(cidr) {
+                    let except = ib["except"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_str().and_then(parse_cidr_range_v4))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    return Some(PolicyPeer::IpBlockV4 { lo, hi, except });
+                }
+                if let Some((lo, hi)) = parse_cidr_range_v6(cidr) {
+                    let except = ib["except"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_str().and_then(parse_cidr_range_v6))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    return Some(PolicyPeer::IpBlockV6 { lo, hi, except });
+                }
                 return None;
             }
-            let mut out = BTreeMap::new();
-            if let Some(obj) = sel["matchLabels"].as_object() {
-                for (k, val) in obj {
-                    if let Some(s) = val.as_str() {
-                        out.insert(k.clone(), s.to_string());
-                    }
-                }
-            }
-            Some(out)
-        };
-        let parse_peer = |peer: &serde_json::Value| -> Option<PolicyPeerSelector> {
             let has_pod = peer.get("podSelector").is_some();
             let has_ns = peer.get("namespaceSelector").is_some();
-            if (!has_pod && !has_ns) || peer.get("ipBlock").is_some() {
+            if !has_pod && !has_ns {
                 return None;
             }
             let ns_selector = if has_ns {
-                Some(parse_selector(&peer["namespaceSelector"])?)
+                Some(parse_label_selector(&peer["namespaceSelector"])?)
             } else {
                 None
             };
             let pod_selector = if has_pod {
-                parse_selector(&peer["podSelector"])?
+                parse_label_selector(&peer["podSelector"])?
             } else {
-                BTreeMap::new()
+                LabelSelector::default()
             };
-            Some(PolicyPeerSelector {
+            Some(PolicyPeer::Pods {
                 ns_selector,
                 pod_selector,
             })
         };
-        let parse_ports = |arr: &serde_json::Value| -> Vec<PolicyPortSpec> {
-            arr.as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|p| {
-                            let port = p["port"].as_u64()? as u16;
-                            let proto = match p["protocol"].as_str().unwrap_or("TCP") {
-                                "UDP" => Proto::Udp,
-                                "SCTP" => Proto::Sctp,
-                                _ => Proto::Tcp,
-                            };
-                            Some(PolicyPortSpec { proto, port })
+        let parse_ports = |arr: &serde_json::Value| -> Vec<PolicyPortMatch> {
+            let Some(a) = arr.as_array() else {
+                return vec![PolicyPortMatch::Any];
+            };
+            if a.is_empty() {
+                return vec![PolicyPortMatch::Any];
+            }
+            a.iter()
+                .filter_map(|p| {
+                    let proto = match p["protocol"].as_str().unwrap_or("TCP") {
+                        "UDP" => Proto::Udp,
+                        "SCTP" => Proto::Sctp,
+                        _ => Proto::Tcp,
+                    };
+                    if let Some(start) = p["port"].as_u64() {
+                        let start = start as u16;
+                        let end = p["endPort"].as_u64().map(|e| e as u16).unwrap_or(start).max(start);
+                        Some(PolicyPortMatch::Range { proto, start, end })
+                    } else if let Some(pname) = p["port"].as_str() {
+                        Some(PolicyPortMatch::Named {
+                            proto,
+                            name: pname.to_string(),
                         })
-                        .collect()
+                    } else if p.get("port").is_none() {
+                        Some(PolicyPortMatch::Range { proto, start: 0, end: 65535 })
+                    } else {
+                        None
+                    }
                 })
-                .unwrap_or_default()
+                .collect()
         };
-        let Some(pod_selector) = parse_selector(&v["spec"]["podSelector"]) else {
+        let Some(pod_selector) = parse_label_selector(&v["spec"]["podSelector"]) else {
             return;
         };
         let ptypes: Vec<&str> = v["spec"]["policyTypes"]
@@ -3645,17 +4089,12 @@ impl PolicyStore {
         if let Some(rules) = v["spec"]["ingress"].as_array() {
             for r in rules {
                 let ports = parse_ports(&r["ports"]);
-                if r.get("from").is_none() {
+                let peers_arr = r["from"].as_array();
+                if peers_arr.is_none_or(|a| a.is_empty()) {
                     for port in &ports {
-                        allow_ingress.push((
-                            PolicyPeerSelector {
-                                ns_selector: Some(BTreeMap::new()),
-                                pod_selector: BTreeMap::new(),
-                            },
-                            port.clone(),
-                        ));
+                        allow_ingress.push((PolicyPeer::AnyIp, port.clone()));
                     }
-                } else if let Some(peers) = r["from"].as_array() {
+                } else if let Some(peers) = peers_arr {
                     for peer in peers {
                         if let Some(psel) = parse_peer(peer) {
                             for port in &ports {
@@ -3670,17 +4109,12 @@ impl PolicyStore {
         if let Some(rules) = v["spec"]["egress"].as_array() {
             for r in rules {
                 let ports = parse_ports(&r["ports"]);
-                if r.get("to").is_none() {
+                let peers_arr = r["to"].as_array();
+                if peers_arr.is_none_or(|a| a.is_empty()) {
                     for port in &ports {
-                        allow_egress.push((
-                            PolicyPeerSelector {
-                                ns_selector: Some(BTreeMap::new()),
-                                pod_selector: BTreeMap::new(),
-                            },
-                            port.clone(),
-                        ));
+                        allow_egress.push((PolicyPeer::AnyIp, port.clone()));
                     }
-                } else if let Some(peers) = r["to"].as_array() {
+                } else if let Some(peers) = peers_arr {
                     for peer in peers {
                         if let Some(psel) = parse_peer(peer) {
                             for port in &ports {
@@ -3705,6 +4139,9 @@ impl PolicyStore {
     }
 
     /// Ingests a `policy.networking.k8s.io/v1beta1.ClusterNetworkPolicy` JSON object.
+    /// Supports `pods`, `namespaces`, `networks` (IPv4/IPv6 CIDRs), `matchExpressions`,
+    /// `portNumber`, `portRange`, `namedPort`, omitted `ports` (wildcard), and fails CLOSED
+    /// on unrecognized `Deny` peer/port fields instead of leaving traffic unblocked.
     pub fn apply_cluster_network_policy_json(&mut self, event: &str, v: &serde_json::Value) {
         let Some(name) = v["metadata"]["name"].as_str() else {
             return;
@@ -3719,43 +4156,70 @@ impl PolicyStore {
             _ => proxy_core::PolicyTier::Admin,
         };
         let priority = v["spec"]["priority"].as_u64().unwrap_or(0) as u16;
-        let parse_cnp_sel = |sel: &serde_json::Value| -> Option<BTreeMap<String, String>> {
-            if sel["matchExpressions"]
-                .as_array()
-                .is_some_and(|a| !a.is_empty())
-            {
-                return None;
-            }
-            let mut out = BTreeMap::new();
-            if let Some(obj) = sel["matchLabels"].as_object() {
-                for (k, val) in obj {
-                    if let Some(s) = val.as_str() {
-                        out.insert(k.clone(), s.to_string());
-                    }
-                }
-            }
-            Some(out)
-        };
-        let parse_cnp_entity =
-            |ent: &serde_json::Value| -> Option<(Option<BTreeMap<String, String>>, BTreeMap<String, String>)> {
-                if let Some(pods) = ent.get("pods") {
-                    let ns_sel = if pods.get("namespaceSelector").is_some() {
-                        Some(parse_cnp_sel(&pods["namespaceSelector"])?)
-                    } else {
-                        None
-                    };
-                    let pod_sel = parse_cnp_sel(&pods["podSelector"])?;
-                    Some((ns_sel, pod_sel))
-                } else if let Some(nss) = ent.get("namespaces") {
-                    let ns_sel = parse_cnp_sel(nss)?;
-                    Some((Some(ns_sel), BTreeMap::new()))
+        let parse_cnp_subject = |ent: &serde_json::Value| -> Option<(Option<LabelSelector>, LabelSelector)> {
+            if let Some(pods) = ent.get("pods") {
+                let ns_sel = if pods.get("namespaceSelector").is_some() {
+                    Some(parse_label_selector(&pods["namespaceSelector"])?)
                 } else {
                     None
+                };
+                let pod_sel = parse_label_selector(&pods["podSelector"])?;
+                Some((ns_sel, pod_sel))
+            } else if let Some(nss) = ent.get("namespaces") {
+                let ns_sel = parse_label_selector(nss)?;
+                Some((Some(ns_sel), LabelSelector::default()))
+            } else {
+                None
+            }
+        };
+        let parse_cnp_peers = |ent: &serde_json::Value| -> Option<Vec<PolicyPeer>> {
+            if let Some(pods) = ent.get("pods") {
+                let ns_sel = if pods.get("namespaceSelector").is_some() {
+                    Some(parse_label_selector(&pods["namespaceSelector"])?)
+                } else {
+                    None
+                };
+                let pod_sel = parse_label_selector(&pods["podSelector"])?;
+                Some(vec![PolicyPeer::Pods {
+                    ns_selector: ns_sel,
+                    pod_selector: pod_sel,
+                }])
+            } else if let Some(nss) = ent.get("namespaces") {
+                let ns_sel = parse_label_selector(nss)?;
+                Some(vec![PolicyPeer::Pods {
+                    ns_selector: Some(ns_sel),
+                    pod_selector: LabelSelector::default(),
+                }])
+            } else if let Some(nets) = ent["networks"].as_array() {
+                let mut out = Vec::with_capacity(nets.len());
+                for n in nets {
+                    let cidr = n.as_str()?;
+                    if let Some((lo, hi)) = parse_cidr_range_v4(cidr) {
+                        out.push(PolicyPeer::IpBlockV4 { lo, hi, except: vec![] });
+                    } else if let Some((lo, hi)) = parse_cidr_range_v6(cidr) {
+                        out.push(PolicyPeer::IpBlockV6 { lo, hi, except: vec![] });
+                    } else {
+                        return None;
+                    }
                 }
-            };
-        let Some((subject_ns_selector, subject_selector)) = parse_cnp_entity(&v["spec"]["subject"])
-        else {
-            return;
+                Some(out)
+            } else {
+                None
+            }
+        };
+        let (subject_ns_selector, subject_selector) = match parse_cnp_subject(&v["spec"]["subject"]) {
+            Some(s) => s,
+            None => {
+                let has_deny = ["ingress", "egress"].iter().any(|d| {
+                    v["spec"][*d].as_array().is_some_and(|rs| {
+                        rs.iter().any(|r| r["action"].as_str() == Some("Deny"))
+                    })
+                });
+                if !has_deny {
+                    return;
+                }
+                (None, LabelSelector::default())
+            }
         };
         let mut idx = 0usize;
         for (dir_key, direction) in [
@@ -3770,31 +4234,69 @@ impl PolicyStore {
                         _ => proxy_core::PolicyAction::Pass,
                     };
                     let peer_key = if dir_key == "ingress" { "from" } else { "to" };
-                    let peers = r[peer_key].as_array().cloned().unwrap_or_default();
-                    let ports: Vec<PolicyPortSpec> = r["ports"]
-                        .as_array()
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|p| {
-                                    let port = p["portNumber"]["port"].as_u64()? as u16;
-                                    let proto = match p["portNumber"]["protocol"]
-                                        .as_str()
-                                        .unwrap_or("TCP")
-                                    {
-                                        "UDP" => Proto::Udp,
-                                        "SCTP" => Proto::Sctp,
-                                        _ => Proto::Tcp,
-                                    };
-                                    Some(PolicyPortSpec { proto, port })
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    for peer in peers {
-                        let Some((peer_ns_selector, peer_selector)) = parse_cnp_entity(&peer)
-                        else {
-                            continue;
-                        };
+                    let raw_peers = r[peer_key].as_array().cloned().unwrap_or_default();
+                    let ports: Vec<PolicyPortMatch> = match r["ports"].as_array() {
+                        None => vec![PolicyPortMatch::Any],
+                        Some(a) if a.is_empty() => vec![PolicyPortMatch::Any],
+                        Some(a) => {
+                            let mut parsed = Vec::with_capacity(a.len());
+                            for p in a {
+                                if let Some(pn) = p.get("portNumber") {
+                                    if let Some(port) = pn["port"].as_u64() {
+                                        let proto = match pn["protocol"].as_str().unwrap_or("TCP") {
+                                            "UDP" => Proto::Udp,
+                                            "SCTP" => Proto::Sctp,
+                                            _ => Proto::Tcp,
+                                        };
+                                        parsed.push(PolicyPortMatch::Range {
+                                            proto,
+                                            start: port as u16,
+                                            end: port as u16,
+                                        });
+                                        continue;
+                                    }
+                                } else if let Some(pr) = p.get("portRange") {
+                                    if let (Some(s), Some(e)) = (pr["start"].as_u64(), pr["end"].as_u64()) {
+                                        let proto = match pr["protocol"].as_str().unwrap_or("TCP") {
+                                            "UDP" => Proto::Udp,
+                                            "SCTP" => Proto::Sctp,
+                                            _ => Proto::Tcp,
+                                        };
+                                        let start = s as u16;
+                                        let end = (e as u16).max(start);
+                                        parsed.push(PolicyPortMatch::Range { proto, start, end });
+                                        continue;
+                                    }
+                                } else if let Some(np) = p["namedPort"].as_str() {
+                                    parsed.push(PolicyPortMatch::Named {
+                                        proto: Proto::Tcp,
+                                        name: np.to_string(),
+                                    });
+                                    continue;
+                                }
+                                if action == proxy_core::PolicyAction::Deny {
+                                    parsed.push(PolicyPortMatch::Any);
+                                }
+                            }
+                            parsed
+                        }
+                    };
+                    let resolved_peers: Vec<PolicyPeer> = if raw_peers.is_empty() {
+                        vec![PolicyPeer::AnyIp]
+                    } else {
+                        let mut out = Vec::new();
+                        for peer in &raw_peers {
+                            match parse_cnp_peers(peer) {
+                                Some(ps) => out.extend(ps),
+                                None if action == proxy_core::PolicyAction::Deny => {
+                                    out.push(PolicyPeer::AnyIp);
+                                }
+                                None => {}
+                            }
+                        }
+                        out
+                    };
+                    for peer in &resolved_peers {
                         for port in &ports {
                             self.cluster_policies.insert(
                                 format!("{name}/{idx}"),
@@ -3804,8 +4306,7 @@ impl PolicyStore {
                                     subject_ns_selector: subject_ns_selector.clone(),
                                     subject_selector: subject_selector.clone(),
                                     direction,
-                                    peer_ns_selector: peer_ns_selector.clone(),
-                                    peer_selector: peer_selector.clone(),
+                                    peer: peer.clone(),
                                     port: port.clone(),
                                     action,
                                 },
@@ -5016,6 +5517,7 @@ users:
                 labels: BTreeMap::from([("app".into(), "web".into())]),
                 ip_v4: Some(0x0a_f4_00_01),
                 ip_v6: None,
+                named_ports: BTreeMap::new(),
             },
         );
         ps.pods.insert(
@@ -5025,21 +5527,22 @@ users:
                 labels: BTreeMap::from([("app".into(), "client".into())]),
                 ip_v4: Some(0x0a_f4_00_02),
                 ip_v6: None,
+                named_ports: BTreeMap::new(),
             },
         );
         ps.network_policies.insert(
             "default/allow-http".into(),
             K8sNetworkPolicySpec {
                 namespace: "default".into(),
-                pod_selector: BTreeMap::from([("app".into(), "web".into())]),
+                pod_selector: LabelSelector::from_labels(BTreeMap::from([("app".into(), "web".into())])),
                 isolate_ingress: true,
                 isolate_egress: false,
                 allow_ingress: vec![(
-                    PolicyPeerSelector {
+                    PolicyPeer::Pods {
                         ns_selector: None,
-                        pod_selector: BTreeMap::from([("app".into(), "client".into())]),
+                        pod_selector: LabelSelector::from_labels(BTreeMap::from([("app".into(), "client".into())])),
                     },
-                    PolicyPortSpec { proto: Proto::Tcp, port: 80 },
+                    PolicyPortMatch::Range { proto: Proto::Tcp, start: 80, end: 80 },
                 )],
                 allow_egress: vec![],
             },
@@ -5050,11 +5553,13 @@ users:
                 tier: proxy_core::PolicyTier::Admin,
                 priority: 10,
                 subject_ns_selector: None,
-                subject_selector: BTreeMap::from([("app".into(), "web".into())]),
+                subject_selector: LabelSelector::from_labels(BTreeMap::from([("app".into(), "web".into())])),
                 direction: proxy_core::PolicyDirection::Ingress,
-                peer_ns_selector: None,
-                peer_selector: BTreeMap::from([("app".into(), "client".into())]),
-                port: PolicyPortSpec { proto: Proto::Tcp, port: 22 },
+                peer: PolicyPeer::Pods {
+                    ns_selector: None,
+                    pod_selector: LabelSelector::from_labels(BTreeMap::from([("app".into(), "client".into())])),
+                },
+                port: PolicyPortMatch::Range { proto: Proto::Tcp, start: 22, end: 22 },
                 action: proxy_core::PolicyAction::Deny,
             },
         );
@@ -5132,74 +5637,106 @@ users:
                 "metadata": {"name": "prod", "labels": {"env": "prod", "tier": "frontend"}}
             }),
         );
-        assert!(ps.namespace_matches("prod", &BTreeMap::from([("env".into(), "prod".into())])));
-        assert!(!ps.namespace_matches("prod", &BTreeMap::from([("env".into(), "staging".into())])));
-        assert!(!ps.namespace_matches("missing", &BTreeMap::from([("env".into(), "prod".into())])));
+        assert!(ps.namespace_matches("prod", &LabelSelector::from_labels(BTreeMap::from([("env".into(), "prod".into())]))));
+        assert!(!ps.namespace_matches("prod", &LabelSelector::from_labels(BTreeMap::from([("env".into(), "staging".into())]))));
+        assert!(!ps.namespace_matches("missing", &LabelSelector::from_labels(BTreeMap::from([("env".into(), "prod".into())]))));
         ps.apply_namespace_json("DELETED", &serde_json::json!({"metadata": {"name": "prod"}}));
-        assert!(!ps.namespace_matches("prod", &BTreeMap::from([("env".into(), "prod".into())])));
+        assert!(!ps.namespace_matches("prod", &LabelSelector::from_labels(BTreeMap::from([("env".into(), "prod".into())]))));
     }
 
     #[test]
-    fn policy_store_enforces_namespace_selector_and_rejects_match_expressions() {
+    fn policy_store_enforces_match_expressions_ipblock_named_ports_endport_and_fail_closed_deny() {
         let mut ps = PolicyStore::default();
-        ps.apply_namespace_json(
+        ps.apply_namespace_json("ADDED", &serde_json::json!({"metadata": {"name": "prod", "labels": {"env": "prod", "team": "core"}}}));
+        ps.apply_namespace_json("ADDED", &serde_json::json!({"metadata": {"name": "dev", "labels": {"env": "dev"}}}));
+        ps.apply_pod_json(
             "ADDED",
-            &serde_json::json!({"metadata": {"name": "prod", "labels": {"env": "prod"}}}),
-        );
-        ps.apply_namespace_json(
-            "ADDED",
-            &serde_json::json!({"metadata": {"name": "dev", "labels": {"env": "dev"}}}),
+            &serde_json::json!({
+                "metadata": {"name": "api", "namespace": "prod", "labels": {"app": "api", "tier": "backend"}},
+                "spec": {"containers": [{"name": "api", "ports": [{"name": "http", "containerPort": 8080, "protocol": "TCP"}]}]},
+                "status": {"podIPs": [{"ip": "10.244.1.1"}, {"ip": "fd00:1::1"}]}
+            }),
         );
         ps.apply_pod_json(
             "ADDED",
-            &serde_json::json!({"metadata": {"name": "api", "namespace": "prod", "labels": {"app": "api"}}, "status": {"podIP": "10.244.1.1"}}),
+            &serde_json::json!({
+                "metadata": {"name": "fe", "namespace": "prod", "labels": {"app": "fe", "tier": "frontend"}},
+                "status": {"podIPs": [{"ip": "10.244.1.2"}, {"ip": "fd00:1::2"}]}
+            }),
         );
         ps.apply_pod_json(
             "ADDED",
-            &serde_json::json!({"metadata": {"name": "fe", "namespace": "prod", "labels": {"app": "fe"}}, "status": {"podIP": "10.244.1.2"}}),
+            &serde_json::json!({
+                "metadata": {"name": "devcli", "namespace": "dev", "labels": {"app": "fe"}},
+                "status": {"podIPs": [{"ip": "10.244.2.2"}, {"ip": "fd00:2::2"}]}
+            }),
         );
-        ps.apply_pod_json(
-            "ADDED",
-            &serde_json::json!({"metadata": {"name": "devcli", "namespace": "dev", "labels": {"app": "fe"}}, "status": {"podIP": "10.244.2.2"}}),
-        );
-        // Cross-namespace NetworkPolicy allowing only env=prod namespaces + a rejected matchExpressions peer
         ps.apply_network_policy_json(
             "ADDED",
             &serde_json::json!({
-                "metadata": {"name": "ns-scoped", "namespace": "prod"},
+                "metadata": {"name": "prod-api", "namespace": "prod"},
                 "spec": {
-                    "podSelector": {"matchLabels": {"app": "api"}},
+                    "podSelector": {"matchExpressions": [
+                        {"key": "app", "operator": "In", "values": ["api", "svc"]},
+                        {"key": "tier", "operator": "Exists"}
+                    ]},
                     "policyTypes": ["Ingress"],
-                    "ingress": [{
-                        "from": [
-                            {"namespaceSelector": {"matchLabels": {"env": "prod"}}, "podSelector": {"matchLabels": {"app": "fe"}}},
-                            {"podSelector": {"matchExpressions": [{"key": "app", "operator": "In", "values": ["devcli"]}]}}
-                        ],
-                        "ports": [{"protocol": "TCP", "port": 8080}]
-                    }]
+                    "ingress": [
+                        {
+                            "from": [{"namespaceSelector": {"matchExpressions": [{"key": "env", "operator": "In", "values": ["prod"]}]}, "podSelector": {"matchLabels": {"app": "fe"}}}],
+                            "ports": [
+                                {"protocol": "TCP", "port": "http"},
+                                {"protocol": "TCP", "port": 9000, "endPort": 9002}
+                            ]
+                        },
+                        {
+                            "from": [{"ipBlock": {"cidr": "192.168.0.0/16", "except": ["192.168.1.0/24"]}}],
+                            "ports": []
+                        }
+                    ]
                 }
             }),
         );
-        // ClusterNetworkPolicy using namespace-only subject & peer (Admin Deny dev -> prod on 443)
         ps.apply_cluster_network_policy_json(
             "ADDED",
             &serde_json::json!({
-                "metadata": {"name": "deny-dev-to-prod"},
+                "metadata": {"name": "deny-cidr"},
                 "spec": {
                     "tier": "Admin",
-                    "priority": 1,
+                    "priority": 5,
                     "subject": {"namespaces": {"matchLabels": {"env": "prod"}}},
-                    "ingress": [{"action": "Deny", "from": [{"namespaces": {"matchLabels": {"env": "dev"}}}], "ports": [{"portNumber": {"protocol": "TCP", "port": 443}}]}]
+                    "ingress": [
+                        {"action": "Deny", "from": [{"networks": ["192.168.2.0/24"]}]}
+                    ]
                 }
             }),
         );
         let tbl = proxy_core::compile_policy(&ps.compile_snapshot());
-        let k_prod_8080 = proxy_core::PolicyKey { dst_ip: 0x0a_f4_01_01, src_ip: 0x0a_f4_01_02, proto: Proto::Tcp, dst_port: 8080 };
-        let k_dev_8080 = proxy_core::PolicyKey { dst_ip: 0x0a_f4_01_01, src_ip: 0x0a_f4_02_02, proto: Proto::Tcp, dst_port: 8080 };
-        let k_dev_443 = proxy_core::PolicyKey { dst_ip: 0x0a_f4_01_01, src_ip: 0x0a_f4_02_02, proto: Proto::Tcp, dst_port: 443 };
-        assert_eq!(proxy_core::eval_policy_nft(&tbl, &k_prod_8080), proxy_core::PolicyAction::Accept);
-        assert_eq!(proxy_core::eval_policy_nft(&tbl, &k_dev_8080), proxy_core::PolicyAction::Deny);
-        assert_eq!(proxy_core::eval_policy_nft(&tbl, &k_dev_443), proxy_core::PolicyAction::Deny);
+        let api = 0x0a_f4_01_01;
+        let fe = 0x0a_f4_01_02;
+        let dev = 0x0a_f4_02_02;
+        assert_eq!(proxy_core::eval_policy_nft(&tbl, &proxy_core::PolicyKey { dst_ip: api, src_ip: fe, proto: Proto::Tcp, dst_port: 8080 }), proxy_core::PolicyAction::Accept);
+        assert_eq!(proxy_core::eval_policy_nft(&tbl, &proxy_core::PolicyKey { dst_ip: api, src_ip: dev, proto: Proto::Tcp, dst_port: 8080 }), proxy_core::PolicyAction::Deny);
+        assert_eq!(proxy_core::eval_policy_nft(&tbl, &proxy_core::PolicyKey { dst_ip: api, src_ip: fe, proto: Proto::Tcp, dst_port: 9001 }), proxy_core::PolicyAction::Accept);
+        assert_eq!(proxy_core::eval_policy_nft(&tbl, &proxy_core::PolicyKey { dst_ip: api, src_ip: fe, proto: Proto::Tcp, dst_port: 9003 }), proxy_core::PolicyAction::Deny);
+        assert_eq!(proxy_core::eval_policy_nft(&tbl, &proxy_core::PolicyKey { dst_ip: api, src_ip: u32::from_be_bytes([192, 168, 0, 5]), proto: Proto::Udp, dst_port: 5353 }), proxy_core::PolicyAction::Accept);
+        assert_eq!(proxy_core::eval_policy_nft(&tbl, &proxy_core::PolicyKey { dst_ip: api, src_ip: u32::from_be_bytes([192, 168, 1, 5]), proto: Proto::Tcp, dst_port: 80 }), proxy_core::PolicyAction::Deny);
+        assert_eq!(proxy_core::eval_policy_nft(&tbl, &proxy_core::PolicyKey { dst_ip: api, src_ip: u32::from_be_bytes([192, 168, 2, 5]), proto: Proto::Tcp, dst_port: 80 }), proxy_core::PolicyAction::Deny);
+
+        ps.apply_cluster_network_policy_json(
+            "ADDED",
+            &serde_json::json!({
+                "metadata": {"name": "deny-future-peer"},
+                "spec": {
+                    "tier": "Admin",
+                    "priority": 1,
+                    "subject": {"pods": {"podSelector": {"matchLabels": {"app": "api"}}}},
+                    "ingress": [{"action": "Deny", "from": [{"futureUnknownPeer": {"foo": "bar"}}]}]
+                }
+            }),
+        );
+        let tbl2 = proxy_core::compile_policy(&ps.compile_snapshot());
+        assert_eq!(proxy_core::eval_policy_nft(&tbl2, &proxy_core::PolicyKey { dst_ip: api, src_ip: fe, proto: Proto::Tcp, dst_port: 8080 }), proxy_core::PolicyAction::Deny);
     }
 
     #[test]

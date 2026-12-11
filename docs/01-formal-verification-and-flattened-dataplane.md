@@ -74,4 +74,4 @@ In Linux `nf_tables`, `NFT_MSG_NEWSETELEM` with `NLM_F_CREATE` is a silent no-op
 
 ## 4. Scope & Limitations
 
-- `PolicyStore` currently evaluates `matchLabels` selectors on `pods`/`namespaces` and skips non-empty `matchExpressions` or `ipBlock`/`networks` selectors. Skipping unsupported selectors is fail-closed for `NetworkPolicy` allow rules, whereas `ClusterNetworkPolicy` `Deny` rules require explicit `ports` and `pods`/`namespaces` `matchLabels` so an unsupported `Deny` rule is not silently dropped.
+- `PolicyStore` supports `matchLabels`, `matchExpressions` (`In`/`NotIn`/`Exists`/`DoesNotExist`), `ipBlock` (`cidr` minus `except`), CNP `networks` CIDRs, named ports, `endPort`/`portRange`, and wildcard (omitted) `ports` on both IPv4 and IPv6 via 6 exact hash maps plus 6 pairwise-disjoint `pipapo` 4D interval verdict maps (`boxMinus` / `compileRangeSorted_correct` proved in `XProxy/Policy.lean`). Any unrecognized future field on a `ClusterNetworkPolicy` `Deny` rule fails closed by widening to a subject-scoped wildcard `Deny`.

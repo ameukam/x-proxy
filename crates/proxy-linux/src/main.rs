@@ -1174,6 +1174,7 @@ fn main() {
             }
             let snap = proxy_core::PolicySnapshot {
                 rules,
+                range_rules: vec![],
                 isolated_egress: vec![],
                 isolated_ingress: iso_i,
             };
@@ -1251,6 +1252,7 @@ fn main() {
             }
             let snap = proxy_core::PolicySnapshot128 {
                 rules,
+                range_rules: vec![],
                 isolated_egress: vec![],
                 isolated_ingress: iso_i,
             };

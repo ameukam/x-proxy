@@ -69,18 +69,23 @@ spec:
         - operator: Exists
       containers:
         - name: x-proxy
+          # Replace with your internal registry image built from the repository Dockerfile.
           image: x-proxy:local
           imagePullPolicy: IfNotPresent
           args:
             - watch
-            - --kubeconfig
-            - /var/lib/kube-proxy/kubeconfig.conf
+            - --node-name
+            - $(NODE_NAME)
+            - --content-type
+            - protobuf
             - --drain-secs
             - "15"
             - --healthz-bind-address
             - 0.0.0.0:10256
             - --metrics-bind-address
             - 0.0.0.0:10249
+            # Uncomment to enable unified dual-stack NetworkPolicy + ClusterNetworkPolicy enforcement:
+            # - --enable-policy
           env:
             - name: NODE_NAME
               valueFrom:
@@ -117,11 +122,3 @@ spec:
               memory: 16Mi
             limits:
               memory: 256Mi
-          volumeMounts:
-            - name: kube-proxy-config
-              mountPath: /var/lib/kube-proxy
-              readOnly: true
-      volumes:
-        - name: kube-proxy-config
-          configMap:
-            name: kube-proxy

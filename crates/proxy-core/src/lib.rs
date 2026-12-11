@@ -20,12 +20,13 @@ pub use dual_stack::{
     ServiceKey128, ServiceSpec128, Target128,
 };
 pub use policy::{
-    action_rank, apply_policy_batch, apply_policy_batch_v6, compile_policy, compile_policy_v6,
-    eval_policy_dir_nft, eval_policy_dir_nft_v6, eval_policy_dir_spec, eval_policy_dir_spec_v6,
-    eval_policy_nft, eval_policy_nft_v6, eval_policy_spec, eval_policy_spec_v6, plan_policy_diff,
-    plan_policy_diff_v6, PolicyAction, PolicyDirection, PolicyKey, PolicyKey128, PolicyOp,
-    PolicyOp128, PolicyRule, PolicyRule128, PolicySnapshot, PolicySnapshot128, PolicyTable,
-    PolicyTable128, PolicyTier,
+    action_rank, apply_policy_batch, apply_policy_batch_v6, box_minus, box_minus_v6,
+    compile_policy, compile_policy_v6, eval_policy_dir_nft, eval_policy_dir_nft_v6,
+    eval_policy_dir_spec, eval_policy_dir_spec_v6, eval_policy_nft, eval_policy_nft_v6,
+    eval_policy_spec, eval_policy_spec_v6, plan_policy_diff, plan_policy_diff_v6, proto_to_u8,
+    PolicyAction, PolicyDirection, PolicyKey, PolicyKey128, PolicyOp, PolicyOp128, PolicyRangeKey,
+    PolicyRangeKey128, PolicyRangeRule, PolicyRangeRule128, PolicyRule, PolicyRule128,
+    PolicySnapshot, PolicySnapshot128, PolicyTable, PolicyTable128, PolicyTier,
 };
 impl Cidr {
     pub fn contains(&self, ip: IpAddr) -> bool {
