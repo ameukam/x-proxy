@@ -47,23 +47,52 @@ We evaluate `x-proxy` head-to-head against upstream Kubernetes **`kube-proxy v1.
 
 ---
 
-## 3. Flattened 3-Tier Policy Scaling (`bench-policy`)
+## 3. Flattened 3-Tier Policy Scaling (`bench-policy` IPv4 & `bench-policy-v6` IPv6)
 
-Measured on GCP `n4-standard-4` (`Debian 13`, Linux `6.12.121`) with kmod warm-up prior to timing:
+Measured on GCP `n4-standard-4` (`xproxy-n4-bench2`, Debian 13, Linux `6.12.121`, `nftables v1.1.3`) with kmod warm-up prior to timing, including the full 16-byte IPv4 (`KEY_IP_IP_PROTO_PORT`) / 40-byte IPv6 (`KEY_V6_IP_IP_PROTO_PORT`) verdict-map keys and all 12 static `forward`/`policy_egress`/`policy_ingress` rules:
+
+### IPv4 (`table ip x-policy`, 16B keys)
 
 | Policy Rules ($P$) | Total (ms) | Compile (ms) | Netlink Commit (ms) | Incremental Single-Rule ($\mu$s) | `nft` Sets / Chains | Peak RSS (MiB) |
 | --- | --- | --- | --- | --- | --- | --- |
-| **1,000** | 0.95 | 0.14 | 0.82 | 2 | 8 / 3 | 3.8 |
-| **10,000** | **9.39** | 1.31 | 8.08 | 3 | 8 / 3 | 4.8 |
-| **50,000** | 45.04 | 7.81 | 37.22 | 3 | 8 / 3 | 11.1 |
-| **100,000** | 91.42 | 14.22 | 77.20 | 2 | 8 / 3 | 16.9 |
-| **500,000** | **444.85** | 85.16 | 359.69 | 3 | 8 / 3 | 47.7 |
+| **1,000** | 1.14 | 0.18 | 0.95 | 3 | 8 / 3 | 3.8 |
+| **10,000** | **10.49** | 1.40 | 9.09 | 3 | 8 / 3 | 5.0 |
+| **50,000** | 45.46 | 8.33 | 37.13 | 3 | 8 / 3 | 10.7 |
+| **100,000** | 88.93 | 17.15 | 71.78 | 3 | 8 / 3 | 17.2 |
+| **500,000** | **451.40** | 93.93 | 357.48 | 3 | 8 / 3 | 47.9 |
 
-At `10,000` policies, flattened $O(1)$-set netlink eliminates the **27 s** per-policy $O(P)$-set wall (**2,875x faster**), sustaining **2–3 $\mu$s** incremental single-rule updates all the way to `500,000` rules.
+### IPv6 (`table ip6 x-policy`, 40B keys)
+
+| Policy Rules ($P$) | Total (ms) | Compile (ms) | Netlink Commit (ms) | Incremental Single-Rule ($\mu$s) | `nft` Sets / Chains | Peak RSS (MiB) |
+| --- | --- | --- | --- | --- | --- | --- |
+| **1,000** | 1.37 | 0.27 | 1.10 | 3 | 8 / 3 | 4.0 |
+| **10,000** | **11.35** | 2.73 | 8.62 | 4 | 8 / 3 | 7.0 |
+| **50,000** | 53.22 | 14.87 | 38.35 | 3 | 8 / 3 | 19.9 |
+| **100,000** | 106.80 | 30.48 | 76.32 | 3 | 8 / 3 | 35.6 |
+| **500,000** | **531.84** | 162.42 | 369.42 | 3 | 8 / 3 | 163.5 |
+
+At `10,000` policies, flattened $O(1)$-set netlink eliminates the **27 s** per-policy $O(P)$-set wall (**2,574x faster** on IPv4, **2,379x faster** on IPv6), sustaining **3-4 $\mu$s** incremental single-rule updates all the way to `500,000` rules.
 
 ---
 
-## 4. Threats to Validity
+## 4. Live Dataplane Throughput, Tail Latency & 1-Endpoint Churn
 
-- **Dataplane Programming vs Packet Forwarding**: `bench-policy` measures policy compilation and kernel `nf_tables` netlink programming latency, not live packet forwarding PPS under line-rate NIC load. Furthermore, the `xproxy-n4-pol2` `bench-policy` numbers above (`0.95-444.85 ms`) were captured prior to widening policy verdict-map keys from 12B to 16B (`KEY_IP_IP_PROTO_PORT`) and adding the 12 static `forward`/`policy_egress`/`policy_ingress` rules (those subsequent changes were verified in the privileged Linux container test suite, not re-timed on GCP).
-- **VM Cleanup**: All ephemeral GCP VMs (`xproxy-n4-137`, `xproxy-n4-137b`, `xproxy-n4-pol`, `xproxy-n4-pol2`) were deleted immediately after data collection.
+Measured on `xproxy-n4-bench2` using a routed `veth` network namespace (`10.244.0.2:8080` echo backend behind ClusterIP `10.96.0.10:80`). Every request opens a fresh TCP connection (forcing a full `nftables` DNAT lookup on every `SYN`), 2,000 requests at concurrency 1 and 8,000 requests at concurrency 8. Steady-state churn measures single `EndpointSlice` `MODIFIED` event watch-to-commit latency (`10` mutations):
+
+| Services ($N$, $K=4$) | Implementation | `conc=1` req/s (p50 / p99 $\mu$s) | `conc=8` req/s (p50 / p99 $\mu$s) | 1-EP Churn p50 (ms) |
+| --- | --- | --- | --- | --- |
+| **0 (direct veth)** | Baseline (no DNAT) | 12,476 (77 / 126) | 39,210 (171 / 679) | N/A |
+| **1,000** | `x-proxy` | 9,748 (100 / 156) | **32,054** (216 / 715) | **29.2** (`21 us` netlink) |
+| | `kube-proxy v1.37.4` | 10,168 (96 / 146) | 25,824 (167 / 846) | 61.6 |
+| **5,000** | `x-proxy` | **9,624** (102 / **150**) | **33,232** (202 / **707**) | **30.4** (`30 us` netlink) |
+| | `kube-proxy v1.37.4` | 3,224 (107 / 10,584) | 4,950 (114 / 13,690) | 106.0 |
+| **20,000** | `x-proxy` | **9,716** (101 / **143**) | **32,651** (206 / **825**) | **3.5** (`~45 us` netlink) |
+
+`x-proxy`'s flattened $O(1)$ verdict-map dataplane stays completely flat from `1,000` to `20,000` Services (`~9,700` req/s at `conc=1`, `~32,600` req/s at `conc=8`, p99 `143-156 us`). At `5,000` Services, `kube-proxy v1.37.4` collapses to `3,224` req/s (`conc=1`) and `4,950` req/s (`conc=8`) with `10.6-13.7 ms` p99 tail latency (**3.0x-6.7x slower** throughput, **70x worse** `conc=1` p99).
+
+---
+
+## 5. Threats to Validity
+
+- **Single-VM Routed `veth` vs Multi-Node NIC**: Section 4 measures live kernel `nf_tables` DNAT over a routed `veth` pair on `n4-standard-4`, isolating `nftables` lookup/conntrack overhead from physical NIC/driver queues. Multi-node line-rate PPS under NIC RSS/XPS is not measured here.
+- **VM Cleanup**: All ephemeral GCP VMs (`xproxy-n4-137`, `xproxy-n4-137b`, `xproxy-n4-pol`, `xproxy-n4-pol2`, `xproxy-n4-bench2`) were deleted immediately after data collection.

@@ -1212,6 +1212,82 @@ fn main() {
                 "x-proxy-policy P={p} | total_ms={total_ms:.2} (compile={compile_ms:.2} netlink={nl_ms:.2}) | inc_med_us={med_us} | sets=8 chains=3 | peak_rss_mib={rss_mib:.1}"
             );
         }
+        "bench-policy-v6" => {
+            let p: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(10_000);
+            let mut rules = Vec::with_capacity(p);
+            let mut iso_i = Vec::with_capacity(p / 10 + 1);
+            for i in 0..p {
+                let tier = match i % 3 {
+                    0 => proxy_core::PolicyTier::Admin,
+                    1 => proxy_core::PolicyTier::NetworkPolicy,
+                    _ => proxy_core::PolicyTier::Baseline,
+                };
+                let direction = if i % 2 == 0 {
+                    proxy_core::PolicyDirection::Ingress
+                } else {
+                    proxy_core::PolicyDirection::Egress
+                };
+                let dst_ip = 0xfd00_0000_0000_0000_0000_0000_0a_f4_00_01u128 + (i as u128);
+                let src_ip = 0xfd00_0000_0000_0000_0000_0000_0a_f5_00_01u128 + ((i % 4096) as u128);
+                if i % 10 == 0 {
+                    iso_i.push(dst_ip);
+                }
+                rules.push(proxy_core::PolicyRule128 {
+                    tier,
+                    direction,
+                    priority: (i % 1000) as u16,
+                    key: proxy_core::PolicyKey128 {
+                        dst_ip,
+                        src_ip,
+                        proto: Proto::Tcp,
+                        dst_port: 80 + (i % 100) as u16,
+                    },
+                    action: if i % 4 == 0 {
+                        proxy_core::PolicyAction::Deny
+                    } else {
+                        proxy_core::PolicyAction::Accept
+                    },
+                });
+            }
+            let snap = proxy_core::PolicySnapshot128 {
+                rules,
+                isolated_egress: vec![],
+                isolated_ingress: iso_i,
+            };
+            let mut sock = NftSocket::open().expect("open netlink");
+            let _ = netlink::apply_policy_table_v6(&mut sock, &proxy_core::PolicyTable128::default());
+            let t0 = Instant::now();
+            let tbl = proxy_core::compile_policy_v6(&snap);
+            let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let t_nl = Instant::now();
+            netlink::apply_policy_table_v6(&mut sock, &tbl).expect("apply_policy_table_v6");
+            let nl_ms = t_nl.elapsed().as_secs_f64() * 1000.0;
+            let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let mut inc_us = Vec::with_capacity(10);
+            for trial in 0..10u32 {
+                let op = proxy_core::PolicyOp128::AddRule(
+                    proxy_core::PolicyTier::Admin,
+                    proxy_core::PolicyDirection::Ingress,
+                    proxy_core::PolicyKey128 {
+                        dst_ip: 0xfd00_0000_0000_0000_0000_0000_0a_fe_00_01u128 + (trial as u128),
+                        src_ip: 0xfd00_0000_0000_0000_0000_0000_0a_ff_00_01u128,
+                        proto: Proto::Tcp,
+                        dst_port: 443,
+                    },
+                    proxy_core::PolicyAction::Deny,
+                );
+                let ti = Instant::now();
+                netlink::apply_policy_ops_v6(&mut sock, &[op]).expect("inc policy v6 op");
+                inc_us.push(ti.elapsed().as_micros());
+            }
+            inc_us.sort_unstable();
+            let med_us = inc_us[inc_us.len() / 2];
+            let rss_mib = read_vm_hwm_kib().unwrap_or(0) as f64 / 1024.0;
+            let _ = netlink::delete_policy_table_v6(&mut sock);
+            println!(
+                "x-proxy-policy-v6 P={p} | total_ms={total_ms:.2} (compile={compile_ms:.2} netlink={nl_ms:.2}) | inc_med_us={med_us} | sets=8 chains=3 | peak_rss_mib={rss_mib:.1}"
+            );
+        }
         "bench-dual-scale" => {
             let n: usize = args[2].parse().expect("N dual-stack services");
             let k: usize = args[3].parse().expect("K endpoints/svc");

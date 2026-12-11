@@ -6135,13 +6135,11 @@ mod linux {
 pub use linux::{
     apply_full_table, apply_full_table_v6, apply_incremental_ops, apply_incremental_ops_v6,
     apply_policy_ops_v4, apply_policy_ops_v6, apply_policy_table_v4, apply_policy_table_v6,
-    cleanup_kube_proxy_tables, delete_policy_table_v4, delete_table, delete_table_v6,
-    dump_affinity, flush_conntrack_entries, flush_stale_live_conntrack,
+    cleanup_kube_proxy_tables, delete_policy_table_v4, delete_policy_table_v6, delete_table,
+    delete_table_v6, dump_affinity, flush_conntrack_entries, flush_stale_live_conntrack,
     flush_stale_live_conntrack_v6, sync_masq_vips_v4, sync_nodeports_v4, sync_nodeports_v6,
     NftSocket,
 };
-#[cfg(all(test, target_os = "linux"))]
-use linux::delete_policy_table_v6;
 
 #[cfg(not(target_os = "linux"))]
 pub struct NftSocket;
@@ -6349,6 +6347,10 @@ pub fn apply_policy_table_v4(_sock: &mut NftSocket, _tbl: &proxy_core::PolicyTab
 }
 #[cfg(not(target_os = "linux"))]
 pub fn apply_policy_ops_v4(_sock: &mut NftSocket, _ops: &[proxy_core::PolicyOp]) -> io::Result<usize> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "netlink requires Linux"))
+}
+#[cfg(not(target_os = "linux"))]
+pub fn delete_policy_table_v6(_sock: &mut NftSocket) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "netlink requires Linux"))
 }
 #[cfg(not(target_os = "linux"))]
