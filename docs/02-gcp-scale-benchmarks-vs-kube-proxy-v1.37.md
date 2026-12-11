@@ -93,7 +93,24 @@ Measured on `xproxy-n4-bench2` using a routed `veth` network namespace (`10.244.
 `x-proxy`'s flattened $O(1)$ verdict-map dataplane stays completely flat from `1,000` to `20,000` Services (`~9,700` req/s at `conc=1`, `~32,600` req/s at `conc=8`, p99 `143-156 us`). At `5,000` Services, `kube-proxy v1.37.4` keeps flat `p50` (`107-114 us`, since upstream `nftables` mode also dispatches ClusterIPs via a `vmap`), but suffers severe `10.6-13.7 ms` `p99` tail stalls under burst connection load, dragging throughput down to `3,224` req/s (`conc=1`) and `4,950` req/s (`conc=8`) (**3.0x-6.7x slower** throughput, **70x worse** `conc=1` p99).
 ---
 
-## 5. Threats to Validity
+## 5. 2-VM Real `kube-apiserver v1.37.4` + `etcd 3.5.17` Benchmark
+
+To eliminate any `mockapi` synthetic bias, we ran a 2-VM GCP `n4-standard-4` setup in `us-central1-a`: `xproxy-cp` (`10.0.16.56`) running real `etcd v3.5.17` + real `kube-apiserver v1.37.4` over TLS, and `xproxy-worker` (`10.0.16.57`) running `x-proxy` (`--content-type protobuf --min-sync-ms 25`) vs `kube-proxy v1.37.4` (`--proxy-mode=nftables`, default Protobuf + WatchList GA). Steady-state churn issued `20` real strategic-merge `PATCH`es to `EndpointSlice/svc-0-es` via `kube-apiserver` (`100 ms` / `200 ms` pacing) and measured end-to-end `PATCH`-to-kernel-sync latency:
+
+| Services ($N$, $K=3$) | Implementation | Init Wall (ms) | Reconcile (ms) | Peak RSS (MiB) | `nft` Sets / Chains | 20-PATCH Churn p50 / p99 (ms) |
+| --- | --- | --- | --- | --- | --- | --- |
+| **1,000** | `x-proxy` (pb) | **75.4** | **32.8** | **13.4** | 26 / **16** | **32.6 / 34.3** |
+| | `kube-proxy v1.37.4` | 660.5 | 182.6 | 63.9 | 8 / 1,016 | 832.0 / 844.7 |
+| **5,000** | `x-proxy` (pb) | **193.4** | **103.0** | **39.8** | 26 / **16** | **33.5 / 36.7** |
+| | `kube-proxy v1.37.4` | 5,467.4 | 4,772.5 | 118.1 | 15 / 5,031 | 909.9 / 922.5 |
+| **10,000** | `x-proxy` (pb) | **343.5** | **188.5** | **74.7** | 26 / **16** | N/A |
+| | `kube-proxy v1.37.4` | 22,936.1 | 21,828.6 | 200.7 | 15 / 10,031 | N/A |
+
+Against a real `kube-apiserver` + `etcd` control plane over VPC TLS, the scaling gap matches the `mockapi` curve: at `10,000` Services `x-proxy` is **66.8x faster end-to-end** (`343.5 ms` vs `22.94 s`) and **115.8x faster on kernel reconcile** (`188.5 ms` vs `21.83 s`) with **2.7x less RAM**. On real `EndpointSlice` `PATCH` churn, `x-proxy` converges in **32.6-33.5 ms p50 / 34.3-36.7 ms p99** (dominated by its `25 ms` `--min-sync-ms` debounce) vs `kube-proxy v1.37.4`'s **832-910 ms p50 / 845-923 ms p99** (**25.5x-27.2x faster**, with `kube-proxy` reflecting its default `1s` `minSyncPeriod` plus full-table sync overhead).
+
+---
+
+## 6. Threats to Validity
 
 - **Single-VM Routed `veth` vs Multi-Node NIC**: Section 4 measures live kernel `nf_tables` DNAT over a routed `veth` pair on `n4-standard-4`, isolating `nftables` lookup/conntrack overhead from physical NIC/driver queues. Multi-node line-rate PPS under NIC RSS/XPS is not measured here.
-- **VM Cleanup**: All ephemeral GCP VMs (`xproxy-n4-137`, `xproxy-n4-137b`, `xproxy-n4-pol`, `xproxy-n4-pol2`, `xproxy-n4-bench2`) were deleted immediately after data collection.
+- **VM Cleanup**: All ephemeral GCP VMs (`xproxy-n4-137`, `xproxy-n4-137b`, `xproxy-n4-pol`, `xproxy-n4-pol2`, `xproxy-n4-bench2`, `xproxy-cp`, `xproxy-worker`) were deleted immediately after data collection.
