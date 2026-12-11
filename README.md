@@ -17,7 +17,7 @@ Measured on GCP `n4-standard-4` (`4` vCPU, `16 GiB` RAM, `x86_64`, Debian 13, Li
 | **20K Services x 3 PodIPs** | **432.0 ms** wall / 139.4 MiB RSS | 78,770.3 ms wall / 369.2 MiB RSS | **182x faster** (229x reconcile), 2.65x less RAM |
 | **Mega-Service (1 x 10K PodIPs)** | **61.9 ms** wall / 11.2 MiB RSS | 617.3 ms wall / 70.0 MiB RSS | **10.0x faster**, 6.2x less RAM |
 | **300 `Local` LB `healthCheckNodePort`** | **102.8 ms** / **6 threads** / 6.5 MiB | 566.4 ms / 7 threads / 53.5 MiB | **5.5x faster**, 8.2x less RAM |
-| **10K / 500K 3-Tier Policies (`bench-policy`)** | **9.39 ms** / **444.85 ms** (2-3 us inc) | ~27 s at 10K (per-policy sets) | **2,875x faster** at 10K |
+| **10K / 500K 3-Tier Policies (`bench-policy` v4 / v6)** | **10.49 ms** / **451.40 ms** v4; **11.35 ms** / **531.84 ms** v6 (3-4 us inc) | ~27 s at 10K (per-policy sets) | **2,574x faster** v4 at 10K |
 
 ## Formal Verification Stack
 
@@ -47,7 +47,7 @@ sudo proxy-linux watch \
 kubectl apply -f deploy/daemonset.yaml
 ```
 
-Key flags: `--kubeconfig` (supports static tokens, mTLS, and `exec` auth plugins for GKE/EKS/AKS), `--content-type protobuf|json`, `--enable-policy` (dual-stack `table ip/ip6 x-policy` streaming List+Watch reflectors), `--detect-local-mode`, `--otlp-endpoint http(s)://...`, `--healthz-bind-address`, `--metrics-bind-address`, plus `bench-scale` / `bench-dual-scale` / `bench-policy`.
+Key flags: `--kubeconfig` (supports static tokens, mTLS, and `exec` auth plugins for GKE/EKS/AKS), `--content-type protobuf|json`, `--enable-policy` (dual-stack `table ip/ip6 x-policy` streaming List+Watch reflectors), `--detect-local-mode`, `--otlp-endpoint http(s)://...`, `--healthz-bind-address`, `--metrics-bind-address`, plus `bench-scale` / `bench-dual-scale` / `bench-policy` / `bench-policy-v6`.
 
 ## Technical Journals
 

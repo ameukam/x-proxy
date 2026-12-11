@@ -2,7 +2,7 @@
 
 ## Abstract
 
-We evaluate `x-proxy` head-to-head against upstream Kubernetes **`kube-proxy v1.37.4`** (`--proxy-mode=nftables`) on a live Google Cloud Platform `n4-standard-4` VM (`4` vCPU, `16 GiB` RAM, `x86_64`, Debian 13, Linux `6.12.121`), and benchmark `x-proxy`'s flattened 3-tier `nf_tables` policy engine (`bench-policy`) from `1,000` to `500,000` rules. At `20,000` Services, `x-proxy` is **182x faster end-to-end** (`432 ms` vs `78.77 s`) and **229x faster on kernel reconcile** (`336.9 ms` vs `77.07 s`) while using **2.65x less RAM** (`139.4 MiB` vs `369.2 MiB`). On 3-tier network policies, flattened $O(1)$-set netlink commits `10,000` policies in **9.39 ms** (**2,875x faster** than per-policy $O(P)$ sets at `27 s`) and scales linearly to `500,000` policies in **444.85 ms** (`47.7 MiB` RSS) with flat **2–3 $\mu$s** incremental updates.
+We evaluate `x-proxy` head-to-head against upstream Kubernetes **`kube-proxy v1.37.4`** (`--proxy-mode=nftables`) on a live Google Cloud Platform `n4-standard-4` VM (`4` vCPU, `16 GiB` RAM, `x86_64`, Debian 13, Linux `6.12.121`), and benchmark `x-proxy`'s flattened 3-tier `nf_tables` policy engine (`bench-policy` IPv4 16B keys and `bench-policy-v6` IPv6 40B keys) from `1,000` to `500,000` rules. At `20,000` Services, `x-proxy` is **182x faster end-to-end** (`432 ms` vs `78.77 s`) and **229x faster on kernel reconcile** (`336.9 ms` vs `77.07 s`) while using **2.65x less RAM** (`139.4 MiB` vs `369.2 MiB`). On 3-tier network policies, flattened $O(1)$-set netlink commits `10,000` policies in **10.49 ms** IPv4 (**2,574x faster** than per-policy $O(P)$ sets at `27 s`) / **11.35 ms** IPv6 and scales linearly to `500,000` policies in **451.40 ms** IPv4 (`47.9 MiB` RSS) / **531.84 ms** IPv6 (`163.5 MiB` RSS) with flat **3-4 $\mu$s** incremental updates.
 
 ---
 
@@ -79,17 +79,18 @@ At `10,000` policies, flattened $O(1)$-set netlink eliminates the **27 s** per-p
 
 Measured on `xproxy-n4-bench2` using a routed `veth` network namespace (`10.244.0.2:8080` echo backend behind ClusterIP `10.96.0.10:80`). Every request opens a fresh TCP connection (forcing a full `nftables` DNAT lookup on every `SYN`), 2,000 requests at concurrency 1 and 8,000 requests at concurrency 8. Steady-state churn measures single `EndpointSlice` `MODIFIED` event watch-to-commit latency (`10` mutations):
 
-| Services ($N$, $K=4$) | Implementation | `conc=1` req/s (p50 / p99 $\mu$s) | `conc=8` req/s (p50 / p99 $\mu$s) | 1-EP Churn p50 (ms) |
+| Services ($N$, $K=4$) | Implementation | `conc=1` req/s (p50 / p99 $\mu$s) | `conc=8` req/s (p50 / p99 $\mu$s) | 1-EP Churn p50 / p99 (ms, $n=10$) |
 | --- | --- | --- | --- | --- |
 | **0 (direct veth)** | Baseline (no DNAT) | 12,476 (77 / 126) | 39,210 (171 / 679) | N/A |
-| **1,000** | `x-proxy` | 9,748 (100 / 156) | **32,054** (216 / 715) | **29.2** (`21 us` netlink) |
-| | `kube-proxy v1.37.4` | 10,168 (96 / 146) | 25,824 (167 / 846) | 61.6 |
-| **5,000** | `x-proxy` | **9,624** (102 / **150**) | **33,232** (202 / **707**) | **30.4** (`30 us` netlink) |
-| | `kube-proxy v1.37.4` | 3,224 (107 / 10,584) | 4,950 (114 / 13,690) | 106.0 |
-| **20,000** | `x-proxy` | **9,716** (101 / **143**) | **32,651** (206 / **825**) | **3.5** (`~45 us` netlink) |
+| **1,000** | `x-proxy` | 9,748 (100 / 156) | **32,054** (216 / 715) | **29.2** / 4,881* (`21 us` netlink) |
+| | `kube-proxy v1.37.4` | 10,168 (96 / 146) | 25,824 (167 / 846, `ok=7998/8000`) | 61.6 / 30,002* |
+| **5,000** | `x-proxy` | **9,624** (102 / **150**) | **33,232** (202 / **707**) | **30.4** / 4,881* (`30 us` netlink) |
+| | `kube-proxy v1.37.4` | 3,224 (107 / 10,584) | 4,950 (114 / 13,690) | 106.0 / **114.0** |
+| **20,000** | `x-proxy` | **9,716** (101 / **143**) | **32,651** (206 / **825**) | **3.5** / 4,891* (`bench-scale`: `33 us` at 10K, `51 us` at 25K) |
 
-`x-proxy`'s flattened $O(1)$ verdict-map dataplane stays completely flat from `1,000` to `20,000` Services (`~9,700` req/s at `conc=1`, `~32,600` req/s at `conc=8`, p99 `143-156 us`). At `5,000` Services, `kube-proxy v1.37.4` collapses to `3,224` req/s (`conc=1`) and `4,950` req/s (`conc=8`) with `10.6-13.7 ms` p99 tail latency (**3.0x-6.7x slower** throughput, **70x worse** `conc=1` p99).
+*\*Note: With $n=10$ watch mutations against the minimal `mockapi`, the single highest sample (`p99`) hit the harness poll deadline on 1 of 10 trials (`4.88 s` on `x-proxy` from watch-loop reconnect/relist, `30.0 s` on `kube-proxy` at `1K`). On `x-proxy` at `20K`, the lower `3.5 ms` median reflects zero debounce (`--min-sync-ms 0`) firing immediately after watch delivery without an intervening timer tick.*
 
+`x-proxy`'s flattened $O(1)$ verdict-map dataplane stays completely flat from `1,000` to `20,000` Services (`~9,700` req/s at `conc=1`, `~32,600` req/s at `conc=8`, p99 `143-156 us`). At `5,000` Services, `kube-proxy v1.37.4` keeps flat `p50` (`107-114 us`, since upstream `nftables` mode also dispatches ClusterIPs via a `vmap`), but suffers severe `10.6-13.7 ms` `p99` tail stalls under burst connection load, dragging throughput down to `3,224` req/s (`conc=1`) and `4,950` req/s (`conc=8`) (**3.0x-6.7x slower** throughput, **70x worse** `conc=1` p99).
 ---
 
 ## 5. Threats to Validity
