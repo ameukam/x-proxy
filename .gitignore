@@ -1,4 +1,5 @@
 /target
+/target-linux
 /.tools
 /spec/lean/.lake
 /spec/aeneas/.lake
