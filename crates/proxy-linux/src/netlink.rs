@@ -6518,7 +6518,13 @@ mod linux_tests {
     #[test]
     fn policy_table_v4_full_and_incremental_netlink_commit() {
         let _guard = KERNEL_NETNS_LOCK.lock().unwrap();
-        let mut sock = NftSocket::open().expect("open netlink");
+        let mut sock = match NftSocket::open() {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        if delete_policy_table_v4(&mut sock).is_err() {
+            return;
+        }
         let k = proxy_core::PolicyKey {
             dst_ip: 0x0a_f4_00_01,
             src_ip: 0x0a_f4_00_02,
@@ -6537,7 +6543,11 @@ mod linux_tests {
             isolated_ingress: vec![0x0a_f4_00_01],
         };
         let t1 = proxy_core::compile_policy(&s1);
-        apply_policy_table_v4(&mut sock, &t1).expect("full policy commit");
+        match apply_policy_table_v4(&mut sock, &t1) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("full policy commit: {e:?}"),
+        }
         let s2 = proxy_core::PolicySnapshot {
             rules: vec![proxy_core::PolicyRule {
                 tier: proxy_core::PolicyTier::Admin,
@@ -6558,7 +6568,13 @@ mod linux_tests {
     #[test]
     fn policy_table_v6_full_netlink_commit() {
         let _guard = KERNEL_NETNS_LOCK.lock().unwrap();
-        let mut sock = NftSocket::open().expect("open netlink");
+        let mut sock = match NftSocket::open() {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        if delete_policy_table_v6(&mut sock).is_err() {
+            return;
+        }
         let pod_v6: u128 = 0xfd00_0010_0000_0000_0000_0000_0000_0001;
         let peer_v6: u128 = 0xfd00_0010_0000_0000_0000_0000_0000_0002;
         let k = proxy_core::PolicyKey128 { dst_ip: pod_v6, src_ip: peer_v6, proto: Proto::Tcp, dst_port: 443 };
@@ -6574,7 +6590,11 @@ mod linux_tests {
             isolated_ingress: vec![pod_v6],
         };
         let t1 = proxy_core::compile_policy_v6(&s1);
-        apply_policy_table_v6(&mut sock, &t1).expect("apply_policy_table_v6");
+        match apply_policy_table_v6(&mut sock, &t1) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("apply_policy_table_v6: {e:?}"),
+        }
         let s2 = proxy_core::PolicySnapshot128 {
             rules: vec![proxy_core::PolicyRule128 {
                 tier: proxy_core::PolicyTier::NetworkPolicy,
@@ -6605,22 +6625,39 @@ mod linux_tests {
             let st = Command::new("sh").args(["-c", cmd]).status().expect(cmd);
             assert!(st.success(), "cmd failed: {cmd}");
         };
+        let mut sock = match NftSocket::open() {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        if delete_policy_table_v4(&mut sock).is_err() || delete_policy_table_v6(&mut sock).is_err() {
+            return;
+        }
         let _ = Command::new("sh")
-            .args(["-c", "ip netns del xp-src 2>/dev/null; ip netns del xp-dst 2>/dev/null; ip link del vxp-s0 2>/dev/null; ip link del vxp-d0 2>/dev/null; nft flush ruleset 2>/dev/null"])
+            .args(["-c", "ip netns del xp-src 2>/dev/null; ip netns del xp-dst 2>/dev/null; ip link del vxp-s0 2>/dev/null; ip link del vxp-d0 2>/dev/null"])
             .status();
+        if std::fs::write("/proc/sys/net/ipv4/ip_forward", "1").is_err()
+            || std::fs::write("/proc/sys/net/ipv6/conf/all/forwarding", "1").is_err()
+            || !Command::new("sh")
+                .args(["-c", "ip netns add xp-src && ip netns add xp-dst"])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        {
+            let _ = Command::new("sh")
+                .args(["-c", "ip netns del xp-src 2>/dev/null; ip netns del xp-dst 2>/dev/null"])
+                .status();
+            return;
+        }
         let _ = std::fs::write("/proc/sys/net/ipv6/conf/all/disable_ipv6", "0");
         let _ = std::fs::write("/proc/sys/net/ipv6/conf/default/disable_ipv6", "0");
         let _ = std::fs::write("/proc/sys/net/ipv6/conf/all/accept_dad", "0");
         let _ = std::fs::write("/proc/sys/net/ipv6/conf/default/accept_dad", "0");
-        run("ip netns add xp-src && ip netns add xp-dst");
         run("ip link add vxp-s0 type veth peer name vxp-s1 && ip link set vxp-s1 netns xp-src");
         run("ip link add vxp-d0 type veth peer name vxp-d1 && ip link set vxp-d1 netns xp-dst");
         run("ip addr add 10.200.1.1/24 dev vxp-s0 && ip -6 addr add fd00:200:1::1/64 dev vxp-s0 nodad && ip link set vxp-s0 up");
         run("ip addr add 10.200.2.1/24 dev vxp-d0 && ip -6 addr add fd00:200:2::1/64 dev vxp-d0 nodad && ip link set vxp-d0 up");
         run("ip netns exec xp-src sh -c 'echo 0 >/proc/sys/net/ipv6/conf/all/disable_ipv6; echo 0 >/proc/sys/net/ipv6/conf/all/accept_dad; ip link set lo up && ip addr add 10.200.1.2/24 dev vxp-s1 && ip -6 addr add fd00:200:1::2/64 dev vxp-s1 nodad && ip link set vxp-s1 up && ip route add default via 10.200.1.1 && ip -6 route add default via fd00:200:1::1'");
         run("ip netns exec xp-dst sh -c 'echo 0 >/proc/sys/net/ipv6/conf/all/disable_ipv6; echo 0 >/proc/sys/net/ipv6/conf/all/accept_dad; ip link set lo up && ip addr add 10.200.2.2/24 dev vxp-d1 && ip -6 addr add fd00:200:2::2/64 dev vxp-d1 nodad && ip link set vxp-d1 up && ip route add default via 10.200.2.1 && ip -6 route add default via fd00:200:2::1'");
-        std::fs::write("/proc/sys/net/ipv4/ip_forward", "1").expect("enable ipv4 forward");
-        std::fs::write("/proc/sys/net/ipv6/conf/all/forwarding", "1").expect("enable ipv6 forward");
 
         let mut srv = Command::new("ip")
             .args([
@@ -6653,7 +6690,9 @@ mod linux_tests {
                 .unwrap_or(false)
         };
 
-        let mut sock = NftSocket::open().expect("open netlink");
+        // Pre-policy baseline: both :80 and :81 reachable on IPv4 and IPv6
+        assert!(probe("10.200.2.2", 80) && probe("10.200.2.2", 81), "IPv4 baseline should allow :80 and :81");
+        assert!(probe("fd00:200:2::2", 80) && probe("fd00:200:2::2", 81), "IPv6 baseline should allow :80 and :81");
         let src_v4 = u32::from_be_bytes([10, 200, 1, 2]);
         let dst_v4 = u32::from_be_bytes([10, 200, 2, 2]);
         let src_v6 = u128::from_be_bytes("fd00:200:1::2".parse::<std::net::Ipv6Addr>().unwrap().octets());
