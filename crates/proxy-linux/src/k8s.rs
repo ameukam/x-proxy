@@ -3197,6 +3197,7 @@ pub struct LabelSelector {
 }
 
 impl LabelSelector {
+    #[cfg(test)]
     pub fn from_labels(match_labels: BTreeMap<String, String>) -> Self {
         Self {
             match_labels,
