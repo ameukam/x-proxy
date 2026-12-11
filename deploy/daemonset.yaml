@@ -1,0 +1,127 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: x-proxy
+  namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: x-proxy
+rules:
+  - apiGroups: [""]
+    resources: ["services", "nodes", "pods", "namespaces"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["policy.networking.k8s.io"]
+    resources: ["clusternetworkpolicies"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: x-proxy
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: x-proxy
+subjects:
+  - kind: ServiceAccount
+    name: x-proxy
+    namespace: kube-system
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: x-proxy
+  namespace: kube-system
+  labels:
+    k8s-app: x-proxy
+spec:
+  selector:
+    matchLabels:
+      k8s-app: x-proxy
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        k8s-app: x-proxy
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "10249"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: x-proxy
+      automountServiceAccountToken: true
+      hostNetwork: true
+      priorityClassName: system-node-critical
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      tolerations:
+        - operator: Exists
+      containers:
+        - name: x-proxy
+          image: x-proxy:local
+          imagePullPolicy: IfNotPresent
+          args:
+            - watch
+            - --kubeconfig
+            - /var/lib/kube-proxy/kubeconfig.conf
+            - --drain-secs
+            - "15"
+            - --healthz-bind-address
+            - 0.0.0.0:10256
+            - --metrics-bind-address
+            - 0.0.0.0:10249
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          ports:
+            - name: healthz
+              containerPort: 10256
+              protocol: TCP
+            - name: metrics
+              containerPort: 10249
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: 10256
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /livez
+              port: 10256
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: ["NET_ADMIN"]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 16Mi
+            limits:
+              memory: 256Mi
+          volumeMounts:
+            - name: kube-proxy-config
+              mountPath: /var/lib/kube-proxy
+              readOnly: true
+      volumes:
+        - name: kube-proxy-config
+          configMap:
+            name: kube-proxy

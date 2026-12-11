@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Workspace tests (warnings as errors)
+        run: RUSTFLAGS="-D warnings" cargo test --workspace
+      - name: Linux release build (proxy-linux)
+        run: RUSTFLAGS="-D warnings" cargo build --release -p proxy-linux
+
+  tla-and-trace:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Download tla2tools.jar
+        run: |
+          mkdir -p .tools
+          curl -fsSL -o .tools/tla2tools.jar \
+            https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar
+      - name: Model check XProxy.tla and trace validation
+        run: |
+          make check-tla JAVA=java
+          make check-trace JAVA=java
+
+  lean-and-drt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install elan
+        run: curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+      - name: Add elan to PATH
+        run: echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build Lean 4 specification and proofs
+        run: make check-lean
+      - name: Build Aeneas MIR proofs
+        run: make check-aeneas
+      - name: Run 5,000-case Lean 4 DRT oracle
+        run: make check-drt
+
+  docker-multiarch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Verify multi-arch Docker image build (amd64 + arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: false

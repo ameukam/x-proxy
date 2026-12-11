@@ -1,0 +1,11 @@
+/target
+/.tools
+/spec/lean/.lake
+/spec/aeneas/.lake
+/spec/tla/states
+/spec/tla/*.ndjson
+/spec/tla/XProxyTraceInvalid.cfg
+*.tla.old
+.DS_Store
+*_TTrace_*
+spec/tla/*.tla.old

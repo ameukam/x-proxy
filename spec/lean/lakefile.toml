@@ -1,0 +1,10 @@
+name = "xproxy"
+version = "0.1.0"
+defaultTargets = ["XProxy", "xproxy-oracle"]
+
+[[lean_lib]]
+name = "XProxy"
+
+[[lean_exe]]
+name = "xproxy-oracle"
+root = "XProxy.Oracle"
