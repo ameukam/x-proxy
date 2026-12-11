@@ -6591,4 +6591,128 @@ mod linux_tests {
         assert!(apply_policy_ops_v6(&mut sock, &ops).expect("apply_policy_ops_v6") >= 3);
         delete_policy_table_v6(&mut sock).expect("delete_policy_table_v6");
     }
+
+    #[test]
+    fn policy_v4_and_v6_live_packet_drop_isolated() {
+        use std::process::Command;
+        let _guard = KERNEL_NETNS_LOCK.lock().unwrap();
+        if Command::new("ip").arg("-V").output().is_err()
+            || Command::new("python3").arg("--version").output().is_err()
+        {
+            return;
+        }
+        let run = |cmd: &str| {
+            let st = Command::new("sh").args(["-c", cmd]).status().expect(cmd);
+            assert!(st.success(), "cmd failed: {cmd}");
+        };
+        let _ = Command::new("sh")
+            .args(["-c", "ip netns del xp-src 2>/dev/null; ip netns del xp-dst 2>/dev/null; ip link del vxp-s0 2>/dev/null; ip link del vxp-d0 2>/dev/null; nft flush ruleset 2>/dev/null"])
+            .status();
+        let _ = std::fs::write("/proc/sys/net/ipv6/conf/all/disable_ipv6", "0");
+        let _ = std::fs::write("/proc/sys/net/ipv6/conf/default/disable_ipv6", "0");
+        let _ = std::fs::write("/proc/sys/net/ipv6/conf/all/accept_dad", "0");
+        let _ = std::fs::write("/proc/sys/net/ipv6/conf/default/accept_dad", "0");
+        run("ip netns add xp-src && ip netns add xp-dst");
+        run("ip link add vxp-s0 type veth peer name vxp-s1 && ip link set vxp-s1 netns xp-src");
+        run("ip link add vxp-d0 type veth peer name vxp-d1 && ip link set vxp-d1 netns xp-dst");
+        run("ip addr add 10.200.1.1/24 dev vxp-s0 && ip -6 addr add fd00:200:1::1/64 dev vxp-s0 nodad && ip link set vxp-s0 up");
+        run("ip addr add 10.200.2.1/24 dev vxp-d0 && ip -6 addr add fd00:200:2::1/64 dev vxp-d0 nodad && ip link set vxp-d0 up");
+        run("ip netns exec xp-src sh -c 'echo 0 >/proc/sys/net/ipv6/conf/all/disable_ipv6; echo 0 >/proc/sys/net/ipv6/conf/all/accept_dad; ip link set lo up && ip addr add 10.200.1.2/24 dev vxp-s1 && ip -6 addr add fd00:200:1::2/64 dev vxp-s1 nodad && ip link set vxp-s1 up && ip route add default via 10.200.1.1 && ip -6 route add default via fd00:200:1::1'");
+        run("ip netns exec xp-dst sh -c 'echo 0 >/proc/sys/net/ipv6/conf/all/disable_ipv6; echo 0 >/proc/sys/net/ipv6/conf/all/accept_dad; ip link set lo up && ip addr add 10.200.2.2/24 dev vxp-d1 && ip -6 addr add fd00:200:2::2/64 dev vxp-d1 nodad && ip link set vxp-d1 up && ip route add default via 10.200.2.1 && ip -6 route add default via fd00:200:2::1'");
+        std::fs::write("/proc/sys/net/ipv4/ip_forward", "1").expect("enable ipv4 forward");
+        std::fs::write("/proc/sys/net/ipv6/conf/all/forwarding", "1").expect("enable ipv6 forward");
+
+        let mut srv = Command::new("ip")
+            .args([
+                "netns", "exec", "xp-dst", "python3", "-c",
+                concat!(
+                    "import socket, threading, time\n",
+                    "def serve(p):\n",
+                    "    s=socket.socket(socket.AF_INET6, socket.SOCK_STREAM)\n",
+                    "    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n",
+                    "    s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)\n",
+                    "    s.bind(('::', p)); s.listen(16)\n",
+                    "    while True:\n",
+                    "        c,_=s.accept(); c.sendall(b'ok'); c.close()\n",
+                    "for p in (80, 81): threading.Thread(target=serve, args=(p,), daemon=True).start()\n",
+                    "time.sleep(30)\n",
+                ),
+            ])
+            .spawn()
+            .expect("spawn dual-stack listener");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+
+        let probe = |host: &str, port: u16| -> bool {
+            let code = format!(
+                "import socket; s=socket.create_connection(({host:?}, {port}), timeout=0.6); assert s.recv(2)==b'ok'; s.close()"
+            );
+            Command::new("ip")
+                .args(["netns", "exec", "xp-src", "python3", "-c", &code])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        };
+
+        let mut sock = NftSocket::open().expect("open netlink");
+        let src_v4 = u32::from_be_bytes([10, 200, 1, 2]);
+        let dst_v4 = u32::from_be_bytes([10, 200, 2, 2]);
+        let src_v6 = u128::from_be_bytes("fd00:200:1::2".parse::<std::net::Ipv6Addr>().unwrap().octets());
+        let dst_v6 = u128::from_be_bytes("fd00:200:2::2".parse::<std::net::Ipv6Addr>().unwrap().octets());
+
+        let t4 = proxy_core::compile_policy(&proxy_core::PolicySnapshot {
+            rules: vec![proxy_core::PolicyRule {
+                tier: proxy_core::PolicyTier::NetworkPolicy,
+                direction: proxy_core::PolicyDirection::Ingress,
+                priority: 0,
+                key: proxy_core::PolicyKey { dst_ip: dst_v4, src_ip: src_v4, proto: proxy_core::Proto::Tcp, dst_port: 80 },
+                action: proxy_core::PolicyAction::Accept,
+            }],
+            isolated_egress: vec![],
+            isolated_ingress: vec![dst_v4],
+        });
+        let t6 = proxy_core::compile_policy_v6(&proxy_core::PolicySnapshot128 {
+            rules: vec![proxy_core::PolicyRule128 {
+                tier: proxy_core::PolicyTier::NetworkPolicy,
+                direction: proxy_core::PolicyDirection::Ingress,
+                priority: 0,
+                key: proxy_core::PolicyKey128 { dst_ip: dst_v6, src_ip: src_v6, proto: proxy_core::Proto::Tcp, dst_port: 80 },
+                action: proxy_core::PolicyAction::Accept,
+            }],
+            isolated_egress: vec![],
+            isolated_ingress: vec![dst_v6],
+        });
+        apply_policy_table_v4(&mut sock, &t4).expect("apply_policy_table_v4");
+        apply_policy_table_v6(&mut sock, &t6).expect("apply_policy_table_v6");
+
+        // Only table ip x-policy and table ip6 x-policy exist: port 80 allowed, port 81 dropped
+        assert!(probe("10.200.2.2", 80), "IPv4 :80 should be allowed by x-policy");
+        assert!(!probe("10.200.2.2", 81), "IPv4 :81 should be dropped by x-policy");
+        assert!(probe("fd00:200:2::2", 80), "IPv6 :80 should be allowed by x-policy");
+        assert!(!probe("fd00:200:2::2", 81), "IPv6 :81 should be dropped by x-policy");
+
+        // Incremental Admin-tier Deny overrides NetworkPolicy Accept on :80
+        apply_policy_ops_v4(&mut sock, &[proxy_core::PolicyOp::AddRule(
+            proxy_core::PolicyTier::Admin,
+            proxy_core::PolicyDirection::Ingress,
+            proxy_core::PolicyKey { dst_ip: dst_v4, src_ip: src_v4, proto: proxy_core::Proto::Tcp, dst_port: 80 },
+            proxy_core::PolicyAction::Deny,
+        )]).expect("inc v4 admin deny");
+        apply_policy_ops_v6(&mut sock, &[proxy_core::PolicyOp128::AddRule(
+            proxy_core::PolicyTier::Admin,
+            proxy_core::PolicyDirection::Ingress,
+            proxy_core::PolicyKey128 { dst_ip: dst_v6, src_ip: src_v6, proto: proxy_core::Proto::Tcp, dst_port: 80 },
+            proxy_core::PolicyAction::Deny,
+        )]).expect("inc v6 admin deny");
+
+        assert!(!probe("10.200.2.2", 80), "IPv4 :80 should be dropped after Admin Deny");
+        assert!(!probe("fd00:200:2::2", 80), "IPv6 :80 should be dropped after Admin Deny");
+
+        let _ = delete_policy_table_v4(&mut sock);
+        let _ = delete_policy_table_v6(&mut sock);
+        let _ = srv.kill();
+        let _ = srv.wait();
+        let _ = Command::new("sh")
+            .args(["-c", "ip netns del xp-src 2>/dev/null; ip netns del xp-dst 2>/dev/null; ip link del vxp-s0 2>/dev/null; ip link del vxp-d0 2>/dev/null"])
+            .status();
+    }
 }
