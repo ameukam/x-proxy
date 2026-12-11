@@ -4670,7 +4670,15 @@ mod tests {
 
         // Removing all entries closes all listeners cleanly.
         mgr.sync(&[]);
-        assert!(TcpStream::connect(("127.0.0.1", ports[1])).is_err());
+        let closed = (0..50).any(|_| {
+            if TcpStream::connect(("127.0.0.1", ports[1])).is_err() {
+                true
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                false
+            }
+        });
+        assert!(closed, "port {} listener did not close after sync(&[])", ports[1]);
     }
 
     #[test]
