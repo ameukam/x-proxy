@@ -91,6 +91,7 @@ Measured on `xproxy-n4-bench2` using a routed `veth` network namespace (`10.244.
 *\*Note: With $n=10$ watch mutations against the minimal `mockapi`, the single highest sample (`p99`) hit the harness poll deadline on 1 of 10 trials (`4.88 s` on `x-proxy` from watch-loop reconnect/relist, `30.0 s` on `kube-proxy` at `1K`). On `x-proxy` at `20K`, the lower `3.5 ms` median reflects zero debounce (`--min-sync-ms 0`) firing immediately after watch delivery without an intervening timer tick.*
 
 `x-proxy`'s flattened $O(1)$ verdict-map dataplane stays completely flat from `1,000` to `20,000` Services (`~9,700` req/s at `conc=1`, `~32,600` req/s at `conc=8`, p99 `143-156 us`). At `5,000` Services, `kube-proxy v1.37.4` keeps flat `p50` (`107-114 us`, since upstream `nftables` mode also dispatches ClusterIPs via a `vmap`), but suffers severe `10.6-13.7 ms` `p99` tail stalls under burst connection load, dragging throughput down to `3,224` req/s (`conc=1`) and `4,950` req/s (`conc=8`) (**3.0x-6.7x slower** throughput, **70x worse** `conc=1` p99).
+
 ---
 
 ## 5. 2-VM Real `kube-apiserver v1.37.4` + `etcd 3.5.17` Benchmark
