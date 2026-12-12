@@ -228,6 +228,7 @@ fn run_watch_daemon(sock: &mut NftSocket, args: &[String]) {
         env::var("KUBERNETES_SERVICE_HOST").ok(),
         env::var("KUBERNETES_SERVICE_PORT").ok(),
     ) {
+        (Some(h), Some(p)) if h.contains(':') && !h.starts_with('[') => format!("https://[{h}]:{p}"),
         (Some(h), Some(p)) => format!("https://{h}:{p}"),
         _ => "https://127.0.0.1:6443".to_string(),
     };
@@ -355,12 +356,7 @@ fn run_watch_daemon(sock: &mut NftSocket, args: &[String]) {
     let conntrack_max: Option<u32> = flag_val(args, "--conntrack-max").and_then(|v| v.parse().ok());
     let route_localnet = args.iter().any(|a| a == "--route-localnet");
 
-    if cleanup_kube_proxy {
-        match cleanup_kube_proxy_tables(sock) {
-            Ok(()) => log_json("info", "cleanup_kube_proxy_ok", &[]),
-            Err(e) => log_json("warn", "cleanup_kube_proxy_error", &[("error", e.to_string())]),
-        }
-    }
+    let mut pending_cleanup_kp = cleanup_kube_proxy;
     tune_node_sysctls(conntrack_max, route_localnet);
 
     install_signal_handlers();
@@ -701,6 +697,13 @@ fn run_watch_daemon(sock: &mut NftSocket, args: &[String]) {
                         }
                     }
                     initialized = true;
+                    if pending_cleanup_kp {
+                        pending_cleanup_kp = false;
+                        match cleanup_kube_proxy_tables(sock) {
+                            Ok(()) => log_json("info", "cleanup_kube_proxy_ok", &[]),
+                            Err(e) => log_json("warn", "cleanup_kube_proxy_error", &[("error", e.to_string())]),
+                        }
+                    }
                     (
                         if drifted { "drift_full" } else { "init_full" },
                         s4,

@@ -7033,6 +7033,60 @@ mod linux_tests {
         )]).expect("inc v6 admin wildcard deny");
         assert!(!probe("10.200.2.2", 80) && !probe("10.200.2.2", 81), "IPv4 :80/:81 dropped by Admin wildcard Deny");
         assert!(!probe("fd00:200:2::2", 80) && !probe("fd00:200:2::2", 81), "IPv6 :80/:81 dropped by Admin wildcard Deny");
+        let t4_before = proxy_core::compile_policy(&proxy_core::PolicySnapshot {
+            rules: vec![proxy_core::PolicyRule {
+                tier: proxy_core::PolicyTier::NetworkPolicy, direction: proxy_core::PolicyDirection::Ingress, priority: 0,
+                key: proxy_core::PolicyKey { dst_ip: dst_v4, src_ip: src_v4, proto: proxy_core::Proto::Tcp, dst_port: 80 },
+                action: proxy_core::PolicyAction::Accept,
+            }],
+            range_rules: vec![
+                proxy_core::PolicyRangeRule { tier: proxy_core::PolicyTier::NetworkPolicy, direction: proxy_core::PolicyDirection::Ingress, priority: 0, range: cidr_v4, action: proxy_core::PolicyAction::Accept },
+                proxy_core::PolicyRangeRule { tier: proxy_core::PolicyTier::Admin, direction: proxy_core::PolicyDirection::Ingress, priority: 0, range: admin_deny_v4, action: proxy_core::PolicyAction::Deny },
+            ],
+            isolated_egress: vec![], isolated_ingress: vec![dst_v4],
+        });
+        let t4_after = proxy_core::compile_policy(&proxy_core::PolicySnapshot {
+            rules: vec![],
+            range_rules: vec![proxy_core::PolicyRangeRule {
+                tier: proxy_core::PolicyTier::NetworkPolicy, direction: proxy_core::PolicyDirection::Ingress, priority: 0,
+                range: proxy_core::PolicyRangeKey { port_hi: 80, ..cidr_v4 },
+                action: proxy_core::PolicyAction::Accept,
+            }],
+            isolated_egress: vec![], isolated_ingress: vec![dst_v4],
+        });
+        let ops4 = proxy_core::plan_policy_diff(&t4_before, &t4_after);
+        assert!(ops4.iter().any(|op| matches!(op, proxy_core::PolicyOp::DelRange(..))));
+        apply_policy_ops_v4(&mut sock, &ops4).expect("inc v4 DelRange + shrink");
+
+        let t6_before = proxy_core::compile_policy_v6(&proxy_core::PolicySnapshot128 {
+            rules: vec![proxy_core::PolicyRule128 {
+                tier: proxy_core::PolicyTier::NetworkPolicy, direction: proxy_core::PolicyDirection::Ingress, priority: 0,
+                key: proxy_core::PolicyKey128 { dst_ip: dst_v6, src_ip: src_v6, proto: proxy_core::Proto::Tcp, dst_port: 80 },
+                action: proxy_core::PolicyAction::Accept,
+            }],
+            range_rules: vec![
+                proxy_core::PolicyRangeRule128 { tier: proxy_core::PolicyTier::NetworkPolicy, direction: proxy_core::PolicyDirection::Ingress, priority: 0, range: cidr_v6, action: proxy_core::PolicyAction::Accept },
+                proxy_core::PolicyRangeRule128 { tier: proxy_core::PolicyTier::Admin, direction: proxy_core::PolicyDirection::Ingress, priority: 0, range: admin_deny_v6, action: proxy_core::PolicyAction::Deny },
+            ],
+            isolated_egress: vec![], isolated_ingress: vec![dst_v6],
+        });
+        let t6_after = proxy_core::compile_policy_v6(&proxy_core::PolicySnapshot128 {
+            rules: vec![],
+            range_rules: vec![proxy_core::PolicyRangeRule128 {
+                tier: proxy_core::PolicyTier::NetworkPolicy, direction: proxy_core::PolicyDirection::Ingress, priority: 0,
+                range: proxy_core::PolicyRangeKey128 { port_hi: 80, ..cidr_v6 },
+                action: proxy_core::PolicyAction::Accept,
+            }],
+            isolated_egress: vec![], isolated_ingress: vec![dst_v6],
+        });
+        let ops6 = proxy_core::plan_policy_diff_v6(&t6_before, &t6_after);
+        assert!(ops6.iter().any(|op| matches!(op, proxy_core::PolicyOp128::DelRange(..))));
+        apply_policy_ops_v6(&mut sock, &ops6).expect("inc v6 DelRange + shrink");
+
+        assert!(probe("10.200.2.2", 80), "IPv4 :80 restored after DelRange");
+        assert!(!probe("10.200.2.2", 81), "IPv4 :81 dropped after range shrink");
+        assert!(probe("fd00:200:2::2", 80), "IPv6 :80 restored after DelRange");
+        assert!(!probe("fd00:200:2::2", 81), "IPv6 :81 dropped after range shrink");
         let _ = delete_policy_table_v4(&mut sock);
         let _ = delete_policy_table_v6(&mut sock);
         let _ = srv.kill();
