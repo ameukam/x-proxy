@@ -111,7 +111,29 @@ Against a real `kube-apiserver` + `etcd` control plane over VPC TLS, the scaling
 
 ---
 
-## 6. Threats to Validity
+## 6. 4-CNI Compatibility Matrix & Live Zero-Downtime Cutover
+
+Evaluated on identical GCP `n4-standard-4` VMs (`4` vCPU, `16 GiB` RAM, Debian 13, Linux `6.12.121`, `us-central1-a`), each running an isolated 2-node Kubernetes `v1.37` cluster (`x-proxy` via `deploy/daemonset.yaml`, in-cluster `ServiceAccount` auth, `--content-type protobuf`, direct `--api-server`):
+
+| CNI | `x-proxy` Mode | Cross-Node ClusterIP | Hairpin NAT | NodePort (`Cluster`) | NodePort (`ETP: Local`) | Sync Errors |
+| --- | --- | --- | --- | --- | --- | --- |
+| **`kindnet`** | Services + `--enable-policy` | PASS (`from-cp`, `from-w1`) | PASS (`from-w1`) | PASS (`from-cp`) | PASS (`from-w1` only) | `0` |
+| **`Calico v3.29.3`** (VXLAN + Felix) | Services-only | PASS (`from-cp`, `from-w1`) | PASS (`from-w1`) | PASS (`from-cp`) | PASS (`from-w1` only) | `0` |
+| **`Cilium v1.17.2`** * | Services-only | PASS (`from-cp`, `from-w1`) | PASS (`from-w1`) | PASS (`from-w1`) | PASS (`from-w1` only) | `0` |
+| **`Flannel`** (2-VM `kubeadm v1.37.4`) | Services + `--enable-policy` | PASS (`from-cp`, `from-w1`) | PASS (`from-w1`) | PASS (`from-w1`) | N/A | `0` |
+
+*\*Note: `cilium-cli` auto-detected absent `kube-proxy` during `cilium install` and printed that it would replace `kube-proxy` despite `--set kubeProxyReplacement=false`; explicit Helm install is needed to isolate `x-proxy` as sole Service dataplane under Cilium.*
+
+### Live Zero-Downtime `kube-proxy (nftables)` -> `x-proxy` Cutover
+
+On a 2-node Kubernetes `v1.37.0` cluster (`xproxy-cutover`, `kubeProxyMode: nftables`), `cutover-worker` started with `kube-proxy` (`table ip/ip6 kube-proxy` active) and was relabeled to `proxy=x-proxy` (running `x-proxy` with deferred `--cleanup-kube-proxy`) while a continuous prober sent TCP requests every `20 ms` for `18 s` to cross-node ClusterIP `echo-both`:
+
+- **Result**: **`872 / 872` requests succeeded (`0` errors, hitting both `from-cp` and `from-w1`)**.
+- **Post-cutover kernel state**: `table ip x-proxy` active, both `table ip kube-proxy` and `table ip6 kube-proxy` removed automatically after `init_full`, `xproxy_sync_proxy_rules_errors_total == 0`.
+
+---
+
+## 7. Threats to Validity
 
 - **Single-VM Routed `veth` vs Multi-Node NIC**: Section 4 measures live kernel `nf_tables` DNAT over a routed `veth` pair on `n4-standard-4`, isolating `nftables` lookup/conntrack overhead from physical NIC/driver queues. Multi-node line-rate PPS under NIC RSS/XPS is not measured here.
-- **VM Cleanup**: All ephemeral GCP VMs (`xproxy-n4-137`, `xproxy-n4-137b`, `xproxy-n4-pol`, `xproxy-n4-pol2`, `xproxy-n4-bench2`, `xproxy-cp`, `xproxy-worker`) were deleted immediately after data collection.
+- **VM Cleanup**: All ephemeral GCP VMs (`xproxy-n4-137`, `xproxy-n4-137b`, `xproxy-n4-pol`, `xproxy-n4-pol2`, `xproxy-n4-bench2`, `xproxy-cp`, `xproxy-worker`, `xproxy-w1`, `xproxy-cni-kindnet`, `xproxy-cni-calico`, `xproxy-cni-cilium`, `xproxy-cutover`) were deleted immediately after data collection.
