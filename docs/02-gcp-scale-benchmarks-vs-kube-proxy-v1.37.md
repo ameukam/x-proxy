@@ -131,9 +131,21 @@ On a 2-node Kubernetes `v1.37.0` cluster (`xproxy-cutover`, `kubeProxyMode: nfta
 - **Result**: **`872 / 872` requests succeeded (`0` errors, hitting both `from-cp` and `from-w1`)**.
 - **Post-cutover kernel state**: `table ip x-proxy` active, both `table ip kube-proxy` and `table ip6 kube-proxy` removed automatically after `init_full`, `xproxy_sync_proxy_rules_errors_total == 0`.
 
+### Upstream Kubernetes `v1.37.4` `[sig-network]` E2E & Live Cross-Node SCTP on Multi-Node GCP kOps
+
+Evaluated on a 3-node GCP kOps `v1.37.4` cluster (`xproxy-e2e.k8s.local`, `1` control-plane + `2` workers, `n2-standard-4`, Ubuntu 24.04.5 LTS, Linux `7.0.0-1017-gcp`, `containerd 2.3.6`, Flannel VXLAN, `spec.kubeProxy.enabled: false`, `x-proxy` running with `--content-type protobuf --enable-policy --cluster-cidr 100.96.0.0/11` as sole Services + NetworkPolicy controller; `nft list tables` verified only `table ip x-proxy`, `table ip x-policy`, and `table ip6 x-policy`):
+
+| Suite | Scope | Result | Duration |
+| --- | --- | --- | --- |
+| **Live cross-node SCTP ClusterIP DNAT** | `Proto::Sctp` (`IPPROTO_SCTP=132`), `worker-1 -> worker-2` over Flannel VXLAN | **PASS** (`sctp:hello`) | < 1 s |
+| **`[sig-network] Netpol` (sole enforcer)** | Full non-`[Slow]`/`[Disruptive]`/`[Serial]`/`[Flaky]` (`namedPort`, `endPort`, `ipBlock`/`except`, egress, UDP, SCTP, NamespaceSelector, PodSelector, default-deny, cross-ns) | **51 Passed / 0 Failed** | 103.9 s |
+| **`[sig-network] Services`** | Non-cloud, non-`[Slow]`/`[Disruptive]`/`[Serial]`/`[Flaky]` (ClusterIP, NodePort, session affinity, ExternalIP, `internalTrafficPolicy`, `preserve source pod IP`, headless) | **45 Passed / 1 Timed Out** (`should create endpoints for unready pods` hit 10m suite timeout; **46/46 Passed** on single-VM `kind v1.37.0`) | 600.5 s + 4.5 s |
+
+*Operational note*: `--cluster-cidr` must match the cluster's pod CIDR (e.g. `100.96.0.0/11` on kOps vs `10.244.0.0/16` default); a mismatched CIDR causes pod-to-ClusterIP traffic to be masqueraded as external, breaking source-IP preservation and pod-selector `NetworkPolicy` matching.
+
 ---
 
 ## 7. Threats to Validity
 
 - **Single-VM Routed `veth` vs Multi-Node NIC**: Section 4 measures live kernel `nf_tables` DNAT over a routed `veth` pair on `n4-standard-4`, isolating `nftables` lookup/conntrack overhead from physical NIC/driver queues. Multi-node line-rate PPS under NIC RSS/XPS is not measured here.
-- **VM Cleanup**: All ephemeral GCP VMs (`xproxy-n4-137`, `xproxy-n4-137b`, `xproxy-n4-pol`, `xproxy-n4-pol2`, `xproxy-n4-bench2`, `xproxy-cp`, `xproxy-worker`, `xproxy-w1`, `xproxy-cni-kindnet`, `xproxy-cni-calico`, `xproxy-cni-cilium`, `xproxy-cutover`) were deleted immediately after data collection.
+- **VM Cleanup**: All ephemeral GCP VMs and kOps clusters (`xproxy-n4-137`, `xproxy-n4-137b`, `xproxy-n4-pol`, `xproxy-n4-pol2`, `xproxy-n4-bench2`, `xproxy-cp`, `xproxy-worker`, `xproxy-w1`, `xproxy-cni-kindnet`, `xproxy-cni-calico`, `xproxy-cni-cilium`, `xproxy-cutover`, `xproxy-e2e`, `xproxy-e2e-full`, `xproxy-builder`, `xproxy-e2e.k8s.local`) were deleted immediately after data collection.
