@@ -1563,16 +1563,23 @@ fn run_hc_event_loop(wake_r: i32, rx: mpsc::Receiver<HcCmd>) {
                             }
                             let listener = TcpListener::bind(("::", port))
                                 .or_else(|_| TcpListener::bind(("0.0.0.0", port)));
-                            let Ok(listener) = listener else {
-                                crate::obs::log_json(
-                                    "warn",
-                                    "healthcheck_bind_failed",
-                                    &[
-                                        ("port", port.to_string()),
-                                        ("service", format!("{}/{}", entry.namespace, entry.name)),
-                                    ],
-                                );
-                                continue;
+                            let listener = match listener {
+                                Ok(l) => l,
+                                Err(e) => {
+                                    crate::obs::log_json(
+                                        "warn",
+                                        "healthcheck_bind_failed",
+                                        &[
+                                            ("port", port.to_string()),
+                                            (
+                                                "service",
+                                                format!("{}/{}", entry.namespace, entry.name),
+                                            ),
+                                            ("error", e.to_string()),
+                                        ],
+                                    );
+                                    continue;
+                                }
                             };
                             if listener.set_nonblocking(true).is_ok() {
                                 listeners.insert(port, (listener, entry));
@@ -5207,15 +5214,10 @@ mod tests {
 
     #[test]
     fn health_check_poll_loop_serves_many_ports_and_isolates_slow_clients() {
-        // Reserve 16 free ephemeral ports, drop temporary bindings, and manage all 16 in 1 poll thread.
-        let mut ports = Vec::new();
-        let mut guards = Vec::new();
-        for _ in 0..16 {
-            let l = TcpListener::bind(("0.0.0.0", 0)).unwrap();
-            ports.push(l.local_addr().unwrap().port());
-            guards.push(l);
-        }
-        drop(guards);
+        // Pick 16 disjoint non-ephemeral ports directly (no temporary bind/drop guards that
+        // parallel tests calling Command::new() could briefly inherit across fork/exec).
+        let base = 20_000u16 + ((std::process::id() as u16) % 500) * 20;
+        let ports: Vec<u16> = (base..base + 16).collect();
 
         let entries: Vec<HealthCheckEntry> = ports
             .iter()
