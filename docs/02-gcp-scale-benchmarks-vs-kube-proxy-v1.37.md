@@ -94,6 +94,24 @@ Measured on `xproxy-n4-bench2` using a routed `veth` network namespace (`10.244.
 
 ---
 
+### 4b. Multi-Node Physical NIC (`gve` gVNIC, 4 RSS/XPS Queues) Cross-VM Benchmark
+
+Measured across two separate `n4-standard-4` VMs (`xproxy-nic-client` `10.202.0.2` -> `xproxy-nic-server` `10.202.0.3`, Debian 13, Linux `6.12.121`, `gve` driver, `4` RX/TX queues, `nf_conntrack_max=1048576`): packets traverse the real GCP VPC gVNIC -> server `nf_tables` `nat_prerouting` NodePort DNAT -> `FORWARD` -> `veth-h0` -> `pod0` (`10.244.0.10`, 4-thread `SO_REUSEPORT` C TCP/UDP sink + `iperf3 -s`):
+
+| Mode / Scale | `nft` Chains | TCP Fresh-SYN `conc=1` | TCP Fresh-SYN `conc=16` | TCP Fresh-SYN `conc=64` | UDP `64 B` RX Peak PPS (`4` thr) | TCP Bulk (`iperf3 -P 4`) |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Direct gVNIC baseline** (`0` Svcs, no NAT) | `0` | `5,912` req/s (`p99 299 us`) | `75,811` req/s (`p99 387 us`) | `101,157` req/s (`p99 1,308 us`) | `2.17M` PPS | `8.50 Gbps` |
+| **`kube-proxy v1.37.4 (nftables)` — 1,000 Svcs** | `1,018` | `3,309` req/s (`p99 397 us`) | `3,058` req/s (`p99 15,468 us`) | `2,686` req/s (`p99 1,034,728 us`) | `1.01M` PPS | `8.42 Gbps` |
+| **`x-proxy` — 1,000 Svcs** | **`16`** | **`4,027`** req/s (`p99 392 us`) | **`19,339`** req/s (`p99 11,653 us`) | **`79,507`** req/s (**`p99 2,395 us`**) | `962K` PPS | **`8.45 Gbps`** |
+| **`kube-proxy v1.37.4 (nftables)` — 5,000 Svcs** | `5,018` | `3,245` req/s (`p99 391 us`) | `3,057` req/s (`p99 15,186 us`) | `2,736` req/s (`p99 1,035,977 us`) | `937K` PPS | `8.42 Gbps` |
+| **`x-proxy` — 5,000 Svcs** | **`16`** | **`5,304`** req/s (**`p99 344 us`**) | **`63,268`** req/s (**`p99 505 us`**) | **`79,212`** req/s (**`p99 2,426 us`**) | `912K` PPS | **`8.53 Gbps`** |
+
+Key findings over physical gVNIC (`0` errors across all runs):
+- **Fresh-connection rate & tail latency (`5,000` Services)**: `x-proxy` sustains **`79,212 req/s` (`p99 2.43 ms`)** at `conc=64` vs `kube-proxy`'s `2,736 req/s` (`p99 1,036 ms`, 1s SYN retransmit stall) — **29.0x higher RPS** and **427x lower p99** (`20.7x` higher RPS and `30.1x` lower p99 at `conc=16`).
+- **Established-flow bulk throughput & UDP PPS**: both saturate the physical NIC line rate (`8.42–8.53 Gbps` vs `8.50 Gbps` direct baseline) and the Linux `nf_conntrack` + `veth` forwarding ceiling (`~0.91–1.01M` 64B UDP RX PPS vs `2.17M` direct host RX), because packets `2..N` of an established flow hit `nf_conntrack` directly without re-entering `nat_prerouting`.
+
+---
+
 ## 5. 2-VM Real `kube-apiserver v1.37.4` + `etcd 3.5.17` Benchmark
 
 To eliminate any `mockapi` synthetic bias, we ran a 2-VM GCP `n4-standard-4` setup in `us-central1-a`: `xproxy-cp` (`10.0.16.56`) running real `etcd v3.5.17` + real `kube-apiserver v1.37.4` over TLS, and `xproxy-worker` (`10.0.16.57`) running `x-proxy` (`--content-type protobuf --min-sync-ms 25`) vs `kube-proxy v1.37.4` (`--proxy-mode=nftables`, default Protobuf + WatchList GA). Steady-state churn issued `20` real strategic-merge `PATCH`es to `EndpointSlice/svc-0-es` via `kube-apiserver` (`100 ms` / `200 ms` pacing) and measured end-to-end `PATCH`-to-kernel-sync latency:
@@ -171,5 +189,5 @@ Because `kops 1.37.0` rejects IPv6/dual-stack on GCE (`new_cluster.go:1513: IPv6
 
 ## 7. Threats to Validity
 
-- **Single-VM Routed `veth` vs Multi-Node NIC**: Section 4 measures live kernel `nf_tables` DNAT over a routed `veth` pair on `n4-standard-4`, isolating `nftables` lookup/conntrack overhead from physical NIC/driver queues. Multi-node line-rate PPS under NIC RSS/XPS is not measured here.
+- **Single-VM Routed `veth` & Multi-Node Physical gVNIC**: Section 4 isolates `nf_tables` lookup/conntrack overhead over a single-VM routed `veth` pair, while Section 4b validates cross-VM physical `gve` gVNIC (`4` RSS/XPS queues) fresh-SYN RPS, `64 B` UDP RX PPS, and bulk TCP line rate (`8.53 Gbps`).
 - **VM Cleanup**: All ephemeral GCP VMs, VPCs, and kOps clusters (`xproxy-n4-137`, `xproxy-n4-137b`, `xproxy-n4-pol`, `xproxy-n4-pol2`, `xproxy-n4-bench2`, `xproxy-cp`, `xproxy-worker`, `xproxy-w1`, `xproxy-cni-kindnet`, `xproxy-cni-calico`, `xproxy-cni-cilium`, `xproxy-cutover`, `xproxy-e2e`, `xproxy-e2e-full`, `xproxy-builder`, `xproxy-e2e.k8s.local`, `xproxy-kops-kindnet.k8s.local`, `xproxy-kops-cilium.k8s.local`, `xproxy-ds-cp`, `xproxy-ds-w1`, `xproxy-ds-vpc`) were deleted immediately after data collection.
