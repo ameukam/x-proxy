@@ -5137,12 +5137,8 @@ mod tests {
 
     #[test]
     fn kep3836_health_check_node_port_dual_stack_and_http_server() {
-        // Pick a free ephemeral port for live HTTP probe verification.
-        let probe_port = TcpListener::bind(("127.0.0.1", 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        // Use a PID-seeded non-ephemeral port disjoint from the 16-port poll test (base..base+16).
+        let probe_port = 20_000u16 + ((std::process::id() as u16) % 500) * 20 + 17;
         let svc: K8sService = serde_json::from_str(&format!(
             r#"{{
                 "metadata": {{"name": "hc-svc", "namespace": "default"}},
