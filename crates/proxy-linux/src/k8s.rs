@@ -5211,7 +5211,7 @@ mod tests {
         let mut ports = Vec::new();
         let mut guards = Vec::new();
         for _ in 0..16 {
-            let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let l = TcpListener::bind(("0.0.0.0", 0)).unwrap();
             ports.push(l.local_addr().unwrap().port());
             guards.push(l);
         }

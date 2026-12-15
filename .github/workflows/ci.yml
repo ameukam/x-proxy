@@ -46,6 +46,8 @@ jobs:
         run: echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - name: Build Lean 4 specification and proofs
         run: make check-lean
+      - name: Clone Aeneas Lean backend library
+        run: git clone --depth 1 https://github.com/AeneasVerif/aeneas.git .tools/aeneas
       - name: Build Aeneas MIR proofs
         run: make check-aeneas
       - name: Run 5,000-case Lean 4 DRT oracle
