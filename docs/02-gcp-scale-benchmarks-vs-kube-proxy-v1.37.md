@@ -141,11 +141,35 @@ Evaluated on a 3-node GCP kOps `v1.37.4` cluster (`xproxy-e2e.k8s.local`, `1` co
 | **`[sig-network] Netpol` (sole enforcer)** | Full non-`[Slow]`/`[Disruptive]`/`[Serial]`/`[Flaky]` (`namedPort`, `endPort`, `ipBlock`/`except`, egress, UDP, SCTP, NamespaceSelector, PodSelector, default-deny, cross-ns) | **51 Passed / 0 Failed** | 103.9 s |
 | **`[sig-network] Services`** | Non-cloud, non-`[Slow]`/`[Disruptive]`/`[Serial]`/`[Flaky]` (ClusterIP, NodePort, session affinity, ExternalIP, `internalTrafficPolicy`, `preserve source pod IP`, headless) | **45 Passed / 1 Timed Out** (`should create endpoints for unready pods` hit 10m suite timeout; **46/46 Passed** on single-VM `kind v1.37.0`) | 600.5 s + 4.5 s |
 
-*Operational note*: `--cluster-cidr` must match the cluster's pod CIDR (e.g. `100.96.0.0/11` on kOps vs `10.244.0.0/16` default); a mismatched CIDR causes pod-to-ClusterIP traffic to be masqueraded as external, breaking source-IP preservation and pod-selector `NetworkPolicy` matching.
+*Operational note*: `deploy/daemonset.yaml` now defaults to `--detect-local-mode NodeCIDR`, deriving local pod CIDRs from `Node.spec.podCIDR`/`podCIDRs` automatically across kOps (`100.96.0.0/11`, `10.4.0.0/14`), `kind` (`10.244.0.0/16`), and dual-stack clusters.
+
+### Head-to-Head on Multi-Node GCP kOps `v1.37.4`: `x-proxy` vs `kube-proxy (nftables)` (`kindnet` & `Cilium`)
+
+Evaluated on two 3-node GCP kOps `v1.37.4` clusters (`1` control-plane + `2` workers `n2-standard-4`, Ubuntu 24.04.5 LTS, Linux `7.0.0-1017-gcp`, `containerd 2.3.6`). On the Cilium cluster, `spec.networking.cilium.enableNodePort: false` was set and `cilium status` confirmed `KubeProxyReplacement: False`. On each cluster, upstream `kube-proxy v1.37.4 (nftables)` was benchmarked first (`[sig-network] Services [Conformance]` + `500` Services x `3` PodIPs), then evicted and replaced in-place by `x-proxy` (`--detect-local-mode NodeCIDR --content-type protobuf --cleanup-kube-proxy`):
+
+| kOps `v1.37.4` CNI | Proxy | Services `[Conformance]` | Worker RSS (500 Svcs) | `nft` Chains (`table ip`) | Full Sync / Notes |
+| --- | --- | --- | --- | --- | --- |
+| **`kindnet`** | `kube-proxy (nftables)` | **15 / 15** (`77.8 s`) | `52.9 MiB` (`54,132 KiB`) | `519` | `1,110.9 ms` cumulative (`49` syncs) |
+| **`kindnet`** | **`x-proxy`** | **15 / 15** (`29.2 s`) | **`9.8 MiB`** (`10,080 KiB`, **5.4x less**) | **`18`** (**28.8x fewer**) | **`20.08 ms`** (`1` `init_full`, `0` errors, `table ip kube-proxy` removed) |
+| **`Cilium`** (`KubeProxyReplacement: False`) | `kube-proxy (nftables)` | **15 / 15** (`68.1 s`) | `52.4 MiB` (`53,692 KiB`) | `519` | `1,166.4 ms` cumulative (`58` syncs) |
+| **`Cilium`** (`KubeProxyReplacement: False`) | **`x-proxy`** | **15 / 15** (`66.2 s`) | **`10.6 MiB`** (`10,808 KiB`, **5.0x less**) | **`18`** (**28.8x fewer**) | **`35.41 ms`** (`1` `init_full`, `0` errors, `table ip kube-proxy` removed) |
+
+### Head-to-Head Dual-Stack (`IPv4 + IPv6`) on GCE `IPV4_IPV6`: `[Feature:IPv6DualStack]` (`kindnet` & `Cilium`)
+
+Because `kops 1.37.0` rejects IPv6/dual-stack on GCE (`new_cluster.go:1513: IPv6 support is available only on AWS` and single-CIDR `podCIDR`/`serviceClusterIPRange` validation), dual-stack head-to-head testing ran on two `n4-standard-4` VMs (`Debian 13`, Linux `6.12.121`, `kubeadm v1.37.4`, `podSubnet: 10.244.0.0/16,fd00:10:244::/56`, `serviceSubnet: 10.96.0.0/16,fd00:10:96::/112`) on a GCE `IPV4_IPV6` subnet with L2 VXLAN interconnect:
+
+| Dual-Stack CNI (`v1.37.4`) | Proxy | `[Feature:IPv6DualStack]` (22 specs) | `x-proxy` Kernel Tables & Sync Errors |
+| --- | --- | --- | --- |
+| **`kindnet`** | `kube-proxy (nftables)` | **19 Passed / 3 Failed** (`510.2 s`) | baseline |
+| **`kindnet`** | **`x-proxy`** | **19 Passed / 3 Failed** (`510.2 s`, identical 3 specs) | `table ip x-proxy` + `table ip6 x-proxy`, `0` errors (`init=1, inc=72`) |
+| **`Cilium v1.17.2`** (Helm `kubeProxyReplacement=false`, verified via `cilium-dbg status`) | `kube-proxy (nftables)` | **17 Passed / 5 Failed** (`361.4 s`) | baseline |
+| **`Cilium v1.17.2`** (Helm `kubeProxyReplacement=false`, verified via `cilium-dbg status`) | **`x-proxy`** | **17 Passed / 5 Failed** (`365.6 s`, identical 5 specs) | `table ip x-proxy` + `table ip6 x-proxy`, `0` errors (`init=1, inc=70`) |
+
+*Identical failure parity*: under Cilium `KubeProxyReplacement: False` (`Routing: Tunnel [vxlan], Host: Legacy`), both `kube-proxy (nftables)` and `x-proxy` failed the exact same 5 `Services Secondary IP Family` specs (cross-node IPv6 ClusterIP succeeded, while same-node IPv6 hairpin under Cilium legacy host routing missed the local pod); under `kindnet`, both failed the exact same 3 specs.
 
 ---
 
 ## 7. Threats to Validity
 
 - **Single-VM Routed `veth` vs Multi-Node NIC**: Section 4 measures live kernel `nf_tables` DNAT over a routed `veth` pair on `n4-standard-4`, isolating `nftables` lookup/conntrack overhead from physical NIC/driver queues. Multi-node line-rate PPS under NIC RSS/XPS is not measured here.
-- **VM Cleanup**: All ephemeral GCP VMs and kOps clusters (`xproxy-n4-137`, `xproxy-n4-137b`, `xproxy-n4-pol`, `xproxy-n4-pol2`, `xproxy-n4-bench2`, `xproxy-cp`, `xproxy-worker`, `xproxy-w1`, `xproxy-cni-kindnet`, `xproxy-cni-calico`, `xproxy-cni-cilium`, `xproxy-cutover`, `xproxy-e2e`, `xproxy-e2e-full`, `xproxy-builder`, `xproxy-e2e.k8s.local`) were deleted immediately after data collection.
+- **VM Cleanup**: All ephemeral GCP VMs, VPCs, and kOps clusters (`xproxy-n4-137`, `xproxy-n4-137b`, `xproxy-n4-pol`, `xproxy-n4-pol2`, `xproxy-n4-bench2`, `xproxy-cp`, `xproxy-worker`, `xproxy-w1`, `xproxy-cni-kindnet`, `xproxy-cni-calico`, `xproxy-cni-cilium`, `xproxy-cutover`, `xproxy-e2e`, `xproxy-e2e-full`, `xproxy-builder`, `xproxy-e2e.k8s.local`, `xproxy-kops-kindnet.k8s.local`, `xproxy-kops-cilium.k8s.local`, `xproxy-ds-cp`, `xproxy-ds-w1`, `xproxy-ds-vpc`) were deleted immediately after data collection.
