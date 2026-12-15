@@ -76,6 +76,8 @@ spec:
             - watch
             - --node-name
             - $(NODE_NAME)
+            - --detect-local-mode
+            - NodeCIDR
             - --content-type
             - protobuf
             - --drain-secs
